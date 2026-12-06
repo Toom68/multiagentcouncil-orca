@@ -70,6 +70,9 @@ import type {
   ClaimStatus,
   CouncilStaff,
   ExecutionConfig,
+  PhaseAttemptRemote,
+  RemoteSiteConfig,
+  Result,
   FindingKind,
   ParticipantStatus,
   AttemptStatus,
@@ -337,6 +340,7 @@ const JOURNAL_EVENT_TYPES = [
   'claim.updated', 'report.written', 'supervisor.retired', 'error', 'run.finished',
   'launch.submit_check', 'launch.submit_nudge', 'launch.submit_unconfirmed',
   'terminal.close', 'lean.env',
+  'remote.worktree', 'remote.import', 'launch.remote_observed',
 ] as const;
 
 // Compile-time exhaustiveness: fails to compile if EITHER the enum misses a
@@ -487,9 +491,9 @@ export function resolveConfig(raw: unknown): ParseResult<CouncilConfig> {
   if (staffRaw !== undefined) {
     const s = reqObj(staffRaw, 'config.staff', issues);
     if (s !== null) {
-      const organiser = parseAgentChoice(s.organiser, 'config.staff.organiser', issues);
-      const scribe = parseAgentChoice(s.scribe, 'config.staff.scribe', issues);
-      const supervisor = parseAgentChoice(s.supervisor, 'config.staff.supervisor', issues);
+      const organiser = parseStaffChoice(s.organiser, 'config.staff.organiser', issues);
+      const scribe = parseStaffChoice(s.scribe, 'config.staff.scribe', issues);
+      const supervisor = parseStaffChoice(s.supervisor, 'config.staff.supervisor', issues);
       if (organiser !== null && scribe !== null && supervisor !== null) {
         staff = { organiser, scribe, supervisor };
       }
@@ -522,6 +526,28 @@ export function resolveConfig(raw: unknown): ParseResult<CouncilConfig> {
     }
   }
 
+  // Remote sites — presence preserved exactly (absent stays absent so legacy
+  // configs keep their canonical hash); every present entry must validate.
+  const remoteSitesRaw = (r as Record<string, unknown>).remoteSites;
+  let remoteSites: Record<string, RemoteSiteConfig> | undefined;
+  if (remoteSitesRaw !== undefined) {
+    const m = reqObj(remoteSitesRaw, 'config.remoteSites', issues);
+    if (m !== null) {
+      const entries = Object.entries(m);
+      if (entries.length > 16) issues.push(fail('config.remoteSites', 'too_many', 'at most 16 remote sites'));
+      remoteSites = {};
+      for (const [key, value] of entries) {
+        const p = `config.remoteSites.${key}`;
+        if (!ID_RE.test(key)) {
+          issues.push(fail(p, 'bad_id', 'site id must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/'));
+          continue;
+        }
+        const site = parseRemoteSite(value, p, issues);
+        if (site !== null) remoteSites[key] = site;
+      }
+    }
+  }
+
   const schemaVersion = (r as Record<string, unknown>).schemaVersion;
   if (schemaVersion !== undefined && !reqVersion(schemaVersion, 'config.schemaVersion', issues)) {
     // issue already recorded
@@ -546,10 +572,120 @@ export function resolveConfig(raw: unknown): ParseResult<CouncilConfig> {
     ...(staff !== undefined ? { staff } : {}),
     ...(execution !== undefined ? { execution } : {}),
     ...(leanMcp !== undefined ? { leanMcp } : {}),
+    ...(remoteSites !== undefined ? { remoteSites } : {}),
   });
 }
 
+// ─── Remote sites ────────────────────────────────────────────────────────────
+
+/** Orca environment / lender repo id: the adapter's safe-value grammar. */
+const REMOTE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/;
+/**
+ * Lender folder path — same rule as the adapter's assertPathValue: no leading
+ * `-`, no `..` segment, no control or shell-glob characters.
+ */
+const REMOTE_PATH_RE = /^(?!-)(?!.*(?:^|[\/\\])\.\.(?:[\/\\]|$))[^<>"|?*\x00-\x1f]{1,512}$/;
+/** Full git commit id (sha-1 or sha-256 object format). */
+export const GIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** Artifact branch: `council/<runId>/<participantId>/<attemptId>` (ID segments). */
+export const ARTIFACT_BRANCH_RE = /^council\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+function reqRemoteToken(u: unknown, path: string, issues: ValidationIssue[]): string | null {
+  const s = reqStr(u, path, issues, { max: 256 });
+  if (s === null) return null;
+  if (!REMOTE_TOKEN_RE.test(s)) {
+    issues.push(fail(path, 'bad_token', 'must match /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/'));
+    return null;
+  }
+  return s;
+}
+
+/**
+ * An https git URL with no credentials: refuses userinfo (`user:token@`),
+ * query strings and fragments, whitespace and non-https schemes. Returns the
+ * input verbatim (no normalization) so the bound bytes are what was written.
+ */
+function reqHttpsUrl(u: unknown, path: string, issues: ValidationIssue[]): string | null {
+  const s = reqStr(u, path, issues, { max: 512 });
+  if (s === null) return null;
+  if (/\s/.test(s) || s.includes('?') || s.includes('#')) {
+    issues.push(fail(path, 'bad_url', 'must not contain whitespace, a query or a fragment'));
+    return null;
+  }
+  let url: URL;
+  try {
+    url = new URL(s);
+  } catch {
+    issues.push(fail(path, 'bad_url', 'not a valid URL'));
+    return null;
+  }
+  if (url.protocol !== 'https:') {
+    issues.push(fail(path, 'bad_url', 'must be an https:// URL'));
+    return null;
+  }
+  if (url.username !== '' || url.password !== '' || s.slice('https://'.length).split('/')[0]!.includes('@')) {
+    issues.push(fail(path, 'url_userinfo', 'credentials in the URL are refused — the lender uses its own git credentials'));
+    return null;
+  }
+  if (url.hostname === '' || url.pathname === '/' || url.pathname === '') {
+    issues.push(fail(path, 'bad_url', 'must name a host and a repository path'));
+    return null;
+  }
+  return s;
+}
+
+function parseRemoteSite(u: unknown, path: string, issues: ValidationIssue[]): RemoteSiteConfig | null {
+  const o = reqObj(u, path, issues);
+  if (o === null) return null;
+  const environment = reqRemoteToken(o.environment, `${path}.environment`, issues);
+  let workspace: RemoteSiteConfig['workspace'] | null = null;
+  const w = reqObj(o.workspace, `${path}.workspace`, issues);
+  if (w !== null) {
+    const kind = reqEnum(w.kind, ['repo', 'path'] as const, `${path}.workspace.kind`, issues);
+    if (kind === 'repo') {
+      const repoId = reqRemoteToken(w.repoId, `${path}.workspace.repoId`, issues);
+      if (repoId !== null) workspace = { kind: 'repo', repoId };
+    } else if (kind === 'path') {
+      const p = reqStr(w.path, `${path}.workspace.path`, issues, { max: 512 });
+      if (p !== null && !REMOTE_PATH_RE.test(p)) {
+        issues.push(fail(`${path}.workspace.path`, 'unsafe_path', 'path must not start with "-", contain ".." segments, or control/glob characters'));
+      } else if (p !== null) {
+        workspace = { kind: 'path', path: p };
+      }
+    }
+  }
+  const targetOrigin = reqHttpsUrl(o.targetOrigin, `${path}.targetOrigin`, issues);
+  if (o.artifactRemote === undefined) {
+    issues.push(fail(`${path}.artifactRemote`, 'required', 'artifactRemote is required for a remote site (a dedicated private repo; no default to targetOrigin)'));
+  }
+  const artifactRemote = o.artifactRemote === undefined ? null : reqHttpsUrl(o.artifactRemote, `${path}.artifactRemote`, issues);
+  let artifactRemotePublicOk: boolean | undefined;
+  if (o.artifactRemotePublicOk !== undefined) {
+    if (!isBool(o.artifactRemotePublicOk)) issues.push(fail(`${path}.artifactRemotePublicOk`, 'type', 'expected boolean'));
+    else artifactRemotePublicOk = o.artifactRemotePublicOk;
+  }
+  if (environment === null || workspace === null || targetOrigin === null || artifactRemote === null) return null;
+  const out: RemoteSiteConfig = { environment, workspace, targetOrigin, artifactRemote };
+  if (artifactRemotePublicOk !== undefined) out.artifactRemotePublicOk = artifactRemotePublicOk;
+  return out;
+}
+
+/** Own-key lookup — inherited names ("constructor", "toString") are never sites. */
+export function hasRemoteSite(sites: CouncilConfig['remoteSites'], site: string): boolean {
+  return sites !== undefined && Object.prototype.hasOwnProperty.call(sites, site);
+}
+
 // ─── AgentChoice ─────────────────────────────────────────────────────────────
+
+/** Staff (organiser/scribe/supervisor) always run locally — `site` is refused. */
+function parseStaffChoice(u: unknown, path: string, issues: ValidationIssue[]): AgentChoice | null {
+  const c = parseAgentChoice(u, path, issues);
+  if (c !== null && c.site !== undefined) {
+    issues.push(fail(`${path}.site`, 'remote_staff', 'staff roles run locally — only reviewer seats may name a remote site'));
+    return null;
+  }
+  return c;
+}
 
 function parseAgentChoice(u: unknown, path: string, issues: ValidationIssue[]): AgentChoice | null {
   const o = reqObj(u, path, issues);
@@ -565,10 +701,15 @@ function parseAgentChoice(u: unknown, path: string, issues: ValidationIssue[]): 
   if (o.profile !== undefined && o.profile !== null) {
     profile = reqToken(o.profile, `${path}.profile`, issues) ?? undefined;
   }
+  let site: string | undefined;
+  if (o.site !== undefined && o.site !== null) {
+    site = reqId(o.site, `${path}.site`, issues) ?? undefined;
+  }
   if (agent === null || model === null || permissionMode === null) return null;
   const out: AgentChoice = { agent, model, permissionMode };
   if (effort !== undefined) out.effort = effort;
   if (profile !== undefined) out.profile = profile;
+  if (site !== undefined) out.site = site;
   return out;
 }
 
@@ -665,7 +806,16 @@ function parseSeat(u: unknown, path: string, issues: ValidationIssue[]): SeatAss
 
 export function parseApprovedRoster(
   raw: unknown,
-  ctx: { runId?: string; proposed: ProposedRoster; config: Pick<CouncilConfig, 'participants'> },
+  ctx: {
+    runId?: string;
+    proposed: ProposedRoster;
+    /**
+     * `remoteSites` is consulted for seats with `site`: a site must name an
+     * own key of it. A ctx without remoteSites therefore refuses every
+     * remote seat (fail-closed).
+     */
+    config: Pick<CouncilConfig, 'participants'> & Partial<Pick<CouncilConfig, 'remoteSites'>>;
+  },
 ): ParseResult<import('./contracts.js').ApprovedRoster> {
   const issues: ValidationIssue[] = [];
   const o = reqObj(raw, 'roster', issues);
@@ -697,6 +847,9 @@ export function parseApprovedRoster(
       issues.push(fail(`roster.seats[${i}].participantId`, 'duplicate', `duplicate participantId ${parsed.participantId}`));
     if (!proposedIds.has(parsed.perspectiveId))
       issues.push(fail(`roster.seats[${i}].perspectiveId`, 'unknown', `perspectiveId ${parsed.perspectiveId} not in proposed roster`));
+    const site = parsed.agent.site;
+    if (site !== undefined && !hasRemoteSite(ctx.config.remoteSites, site))
+      issues.push(fail(`roster.seats[${i}].agent.site`, 'unknown_site', `site ${site} is not a configured remoteSites key`));
     seatIds.add(parsed.seatId);
     perspectiveIds.add(parsed.perspectiveId);
     participantIds.add(parsed.participantId);
@@ -1925,12 +2078,34 @@ export function parseApprovalBinding(raw: unknown): ParseResult<ApprovalBinding>
   const snapshotId = reqId(o.snapshotId, 'binding.snapshotId', issues);
   const snapshotHeadHash = reqSha256(o.snapshotHeadHash, 'binding.snapshotHeadHash', issues);
   const proposedRosterHash = reqSha256(o.proposedRosterHash, 'binding.proposedRosterHash', issues);
+  // reviewedCommit: presence preserved exactly (legacy bindings lack it).
+  let reviewedCommit: string | null | undefined;
+  if (o.reviewedCommit === null) reviewedCommit = null;
+  else if (o.reviewedCommit !== undefined) reviewedCommit = reqGitSha(o.reviewedCommit, 'binding.reviewedCommit', issues) ?? undefined;
+  if (config !== null) {
+    seats.forEach((s, i) => {
+      if (s.agent.site !== undefined && !hasRemoteSite(config!.remoteSites, s.agent.site))
+        issues.push(fail(`binding.seats[${i}].agent.site`, 'unknown_site', `site ${s.agent.site} is not a configured remoteSites key`));
+    });
+  }
   if (
     issues.length || runId === null || objective === null || config === null ||
     snapshotId === null || snapshotHeadHash === null || proposedRosterHash === null
   )
     return parseFail(issues);
-  return ok({ schemaVersion: SCHEMA_VERSION, runId, objective, seats, proposedRosterHash, config, snapshotId, snapshotHeadHash });
+  const out: ApprovalBinding = { schemaVersion: SCHEMA_VERSION, runId, objective, seats, proposedRosterHash, config, snapshotId, snapshotHeadHash };
+  if (reviewedCommit !== undefined) out.reviewedCommit = reviewedCommit;
+  return ok(out);
+}
+
+function reqGitSha(u: unknown, path: string, issues: ValidationIssue[]): string | null {
+  const s = reqStr(u, path, issues, { max: 64 });
+  if (s === null) return null;
+  if (!GIT_SHA_RE.test(s)) {
+    issues.push(fail(path, 'bad_sha', 'expected a full lowercase hex git commit id'));
+    return null;
+  }
+  return s;
 }
 
 export function parseApprovalRecord(raw: unknown): ParseResult<ApprovalRecord> {
@@ -1983,7 +2158,7 @@ export function buildApprovalBinding(
   proposed: ProposedRoster,
   snapshot: SourceSnapshot,
 ): ApprovalBinding {
-  return {
+  const binding: ApprovalBinding = {
     schemaVersion: SCHEMA_VERSION,
     runId: state.runId,
     objective: state.objective,
@@ -1993,6 +2168,58 @@ export function buildApprovalBinding(
     snapshotId: snapshot.snapshotId,
     snapshotHeadHash: snapshot.headHash,
   };
+  // Only when a seat is remote — legacy bindings keep their exact bytes. The
+  // builder stays total (verify rebuilds stored bindings); refusing a null
+  // gitHead is checkRemoteApproval's job, which approval MUST call first.
+  if (hasRemoteSeat(roster)) binding.reviewedCommit = snapshot.gitHead;
+  return binding;
+}
+
+/** True when any approved seat names a remote site. */
+export function hasRemoteSeat(roster: Pick<ApprovedRoster, 'seats'>): boolean {
+  return roster.seats.some((s) => s.agent.site !== undefined);
+}
+
+/**
+ * Approval-time gate for remote seats — the refusal half of
+ * buildApprovalBinding. Legacy rosters (no `site`) always pass. A roster
+ * with any remote seat requires: every site names an own key of
+ * config.remoteSites, no staff choice carries a site, and the snapshot has
+ * a full git HEAD (the reviewedCommit). Commit equivalence with origin is
+ * proven separately by src/host/git.ts checkSnapshotCommitEquivalence.
+ */
+export function checkRemoteApproval(
+  config: CouncilConfig,
+  roster: Pick<ApprovedRoster, 'seats'>,
+  snapshot: Pick<SourceSnapshot, 'gitHead'>,
+): Result<{ remote: boolean; reviewedCommit: string | null }> {
+  const staff = config.staff;
+  if (staff !== undefined) {
+    for (const role of ['organiser', 'scribe', 'supervisor'] as const) {
+      if (staff[role].site !== undefined) {
+        return { ok: false, error: err('config_invalid', `staff ${role} names a remote site — staff roles run locally`) };
+      }
+    }
+  }
+  if (!hasRemoteSeat(roster)) return { ok: true, value: { remote: false, reviewedCommit: null } };
+  for (const seat of roster.seats) {
+    const site = seat.agent.site;
+    if (site !== undefined && !hasRemoteSite(config.remoteSites, site)) {
+      return {
+        ok: false,
+        error: err('roster_invalid', `seat ${seat.participantId} names unknown site ${site}`, { details: { site } }),
+      };
+    }
+  }
+  if (snapshot.gitHead === null || !GIT_SHA_RE.test(snapshot.gitHead)) {
+    return {
+      ok: false,
+      error: err('roster_invalid', 'remote seat requires a clean pushed commit — the snapshot has no git HEAD', {
+        details: { gitHead: snapshot.gitHead },
+      }),
+    };
+  }
+  return { ok: true, value: { remote: true, reviewedCommit: snapshot.gitHead } };
 }
 
 /**
@@ -2055,7 +2282,38 @@ export function parsePhaseAttempt(raw: unknown): ParseResult<PhaseAttempt> {
     out.supersededBy = by;
     out.supersededReason = why;
   }
+  if (o.remote !== undefined) {
+    const remote = parseAttemptRemote(o.remote, 'attempt.remote', issues);
+    if (remote === null) return parseFail(issues);
+    out.remote = remote;
+  }
   return ok(out);
+}
+
+function parseAttemptRemote(u: unknown, path: string, issues: ValidationIssue[]): PhaseAttemptRemote | null {
+  const o = reqObj(u, path, issues);
+  if (o === null) return null;
+  const before = issues.length;
+  const environment = reqRemoteToken(o.environment, `${path}.environment`, issues);
+  const reviewedSha = reqGitSha(o.reviewedSha, `${path}.reviewedSha`, issues);
+  const artifactBranch = reqStr(o.artifactBranch, `${path}.artifactBranch`, issues, { max: 400 });
+  if (artifactBranch !== null && !ARTIFACT_BRANCH_RE.test(artifactBranch))
+    issues.push(fail(`${path}.artifactBranch`, 'bad_branch', 'expected council/<runId>/<participantId>/<attemptId>'));
+  const worktreeSelector = optStr(o.worktreeSelector, `${path}.worktreeSelector`, issues, { max: 1024 });
+  const serverRunId = optId(o.serverRunId, `${path}.serverRunId`, issues);
+  const remoteTerminal = optId(o.remoteTerminal, `${path}.remoteTerminal`, issues);
+  const artifactSha = o.artifactSha === undefined || o.artifactSha === null ? undefined : (reqGitSha(o.artifactSha, `${path}.artifactSha`, issues) ?? undefined);
+  const expectedModel = o.expectedModel === undefined || o.expectedModel === null ? undefined : (reqToken(o.expectedModel, `${path}.expectedModel`, issues) ?? undefined);
+  const observedModel = optStr(o.observedModel, `${path}.observedModel`, issues, { max: 128 });
+  if (issues.length > before || environment === null || reviewedSha === null || artifactBranch === null) return null;
+  const out: PhaseAttemptRemote = { environment, reviewedSha, artifactBranch };
+  if (worktreeSelector !== undefined) out.worktreeSelector = worktreeSelector;
+  if (serverRunId !== undefined) out.serverRunId = serverRunId;
+  if (remoteTerminal !== undefined) out.remoteTerminal = remoteTerminal;
+  if (artifactSha !== undefined) out.artifactSha = artifactSha;
+  if (expectedModel !== undefined) out.expectedModel = expectedModel;
+  if (observedModel !== undefined) out.observedModel = observedModel;
+  return out;
 }
 
 export function parseParticipant(raw: unknown): ParseResult<Participant> {
@@ -2077,10 +2335,26 @@ export function parseParticipant(raw: unknown): ParseResult<Participant> {
       if (r.ok) attempts.push(r.value);
       else issues.push(...r.issues.map((x) => ({ ...x, path: `participant.attempts[${i}]${x.path ? '.' + x.path.replace(/^attempt\.?/, '') : ''}` })));
     });
+  if (agent !== null && agent.site !== undefined && role !== null && role !== 'reviewer')
+    issues.push(fail('participant.agent.site', 'remote_staff', 'only reviewer participants may be remote'));
+  let remoteWorktree: Participant['remoteWorktree'];
+  if (o.remoteWorktree === null) remoteWorktree = null;
+  else if (o.remoteWorktree !== undefined) {
+    const w = reqObj(o.remoteWorktree, 'participant.remoteWorktree', issues);
+    if (w !== null) {
+      const environment = reqRemoteToken(w.environment, 'participant.remoteWorktree.environment', issues);
+      const selector = reqStr(w.selector, 'participant.remoteWorktree.selector', issues, { max: 1024 });
+      if (!isBool(w.created)) issues.push(fail('participant.remoteWorktree.created', 'type', 'expected boolean'));
+      if (environment !== null && selector !== null && isBool(w.created))
+        remoteWorktree = { environment, selector, created: w.created };
+    }
+  }
   if (issues.length || participantId === null || role === null || seatId === undefined ||
     perspectiveId === undefined || agent === null || retainedTerminal === undefined || status === null)
     return parseFail(issues);
-  return ok({ participantId, role, seatId, perspectiveId, agent, retainedTerminal, attempts, status });
+  const out: Participant = { participantId, role, seatId, perspectiveId, agent, retainedTerminal, attempts, status };
+  if (remoteWorktree !== undefined) out.remoteWorktree = remoteWorktree;
+  return ok(out);
 }
 
 export function parseCouncilState(raw: unknown): ParseResult<CouncilState> {

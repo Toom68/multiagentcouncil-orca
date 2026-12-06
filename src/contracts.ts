@@ -149,6 +149,53 @@ export interface CouncilConfig {
    * processes per idle Devin seat (Windows-verified; see docs/USAGE.md).
    */
   leanMcp?: boolean;
+  /**
+   * Optional remote ("lender") sites a reviewer seat may name through
+   * `AgentChoice.site`. Keys are site ids (ID charset). Absent on legacy runs
+   * so their canonical approval hash is unchanged; when present it is
+   * approval-bound through `config` — changing any member (environment,
+   * workspace, origin, artifact remote, public acknowledgement) invalidates
+   * the approval. Only reviewer seats may be remote; staff stay local.
+   */
+  remoteSites?: Record<string, RemoteSiteConfig>;
+}
+
+/**
+ * Sentinel model/permission token for remote seats: the lender's Devin
+ * install decides the value (Orca/Devin cannot force it). It is never a
+ * local launch token — the catalog refuses it on any choice without `site`.
+ */
+export const HOST_MANAGED = 'host-managed' as const;
+
+/** Where a remote site creates or reuses seat worktrees on the lender. */
+export type RemoteSiteWorkspace =
+  /** `worker-start --worktree new-top-level --repo id:<repoId>` per seat (recommended). */
+  | { kind: 'repo'; repoId: string }
+  /** An existing lender folder workspace (`path:<dir>`); seats use per-attempt subdirs. */
+  | { kind: 'path'; path: string };
+
+/**
+ * One remote site (an Orca saved environment, e.g. "downstairs").
+ *
+ * `artifactRemote` lives HERE (per site, not on CouncilConfig): it is the
+ * push destination the lender's own git credentials must reach, so it is a
+ * property of the site. It is REQUIRED on every site entry — there is no
+ * default to `targetOrigin` (orchestrator amendment A1: a dedicated private
+ * repo receiving zero-parent orphan artifact commits, never the reviewed
+ * project's history). `artifactRemotePublicOk` must be `true` to approve a
+ * site whose artifactRemote is public or of unknown visibility; it is
+ * approval-bound like every other member.
+ */
+export interface RemoteSiteConfig {
+  /** Saved Orca environment selector (name or id), safe token, e.g. "downstairs". */
+  environment: string;
+  workspace: RemoteSiteWorkspace;
+  /** https clone URL the lender uses for the reviewed target. No userinfo, query or fragment. */
+  targetOrigin: string;
+  /** https push URL for orphan artifact commits. No userinfo, query or fragment. Required. */
+  artifactRemote: string;
+  /** Explicit acknowledgement that seat findings may be published to a public artifactRemote. */
+  artifactRemotePublicOk?: boolean;
 }
 
 /** Explicit staff choices — organiser, scribe and supervisor roles. */
@@ -205,6 +252,14 @@ export interface AgentChoice {
    * config-file path. Approval-bound like every other field.
    */
   profile?: string;
+  /**
+   * Remote site id — a key of `CouncilConfig.remoteSites`. Absent ⇒ local.
+   * Approval-bound; reviewer seats only. A remote choice is never launched
+   * locally (no site substitution). For a remote choice `permissionMode`
+   * must be HOST_MANAGED and `model` is HOST_MANAGED or a concrete Devin
+   * model id that is verified (never forced) against the lender's screen.
+   */
+  site?: string;
 }
 
 // ─── Perspectives and roster ─────────────────────────────────────────────────
@@ -291,6 +346,13 @@ export interface ApprovalBinding {
   config: CouncilConfig;
   snapshotId: SnapshotId;
   snapshotHeadHash: string;
+  /**
+   * The reviewed commit sha (= snapshot.gitHead) remote seats check out.
+   * Present ONLY when any seat carries `site`, so legacy hashes are
+   * unchanged. The snapshot head hash does not cover gitHead, hence this
+   * explicit binding member.
+   */
+  reviewedCommit?: string | null;
 }
 
 /** approval.json — persisted approval record. */
@@ -962,6 +1024,30 @@ export interface PhaseAttempt {
    */
   supersededBy?: AttemptId;
   supersededReason?: 'pre_dispatch' | 'fresh_fallback';
+  /** Remote-seat launch facts. Absent on local attempts and legacy runs. */
+  remote?: PhaseAttemptRemote;
+}
+
+/** Remote facts for one PhaseAttempt (`AgentChoice.site` set). */
+export interface PhaseAttemptRemote {
+  /** Orca environment the worker was started on (`--on <env>`). */
+  environment: string;
+  /** Exact lender worktree selector used/created by the start. */
+  worktreeSelector?: string;
+  /** Approved reviewed commit the seat must check out. */
+  reviewedSha: string;
+  /** `council/<runId>/<participantId>/<attemptId>` on the artifact remote. */
+  artifactBranch: string;
+  /** The lender's mirror Run id from the worker-start receipt. */
+  serverRunId?: string;
+  /** Lender-side terminal handle (only valid with `--environment <env>`). */
+  remoteTerminal?: string;
+  /** Fetched artifact commit sha once imported (first sha wins). */
+  artifactSha?: string;
+  /** Approved model expectation: HOST_MANAGED or a concrete Devin model id. */
+  expectedModel?: string;
+  /** Normalized model id read from the lender's Devin status line, when observed. */
+  observedModel?: string;
 }
 
 export type ParticipantStatus =
@@ -989,6 +1075,12 @@ export interface Participant {
   retainedTerminal: TerminalHandle | null;
   attempts: PhaseAttempt[];
   status: ParticipantStatus;
+  /**
+   * The remote seat's lender worktree, reused by exact selector across
+   * phases. `created` is true only when THIS run created it (cleanup removes
+   * only those). Absent/null on local participants and legacy runs.
+   */
+  remoteWorktree?: { environment: string; selector: string; created: boolean } | null;
 }
 
 export type DiscussionStage = 'challenges' | 'responses';
@@ -1076,8 +1168,55 @@ export type JournalEventType =
   | 'launch.submit_unconfirmed'
   | 'terminal.close'
   | 'lean.env'
+  | 'remote.worktree'
+  | 'remote.import'
+  | 'launch.remote_observed'
   | 'error'
   | 'run.finished';
+
+/** Payload of `remote.worktree`: the lender worktree a start used or created. */
+export interface RemoteWorktreePayload {
+  attemptId: AttemptId;
+  environment: string;
+  selector: string;
+  created: boolean;
+}
+
+/** Payload of `remote.import`: verified artifact bytes copied into the run dir. */
+export interface RemoteImportPayload {
+  attemptId: AttemptId;
+  branch: string;
+  artifactSha: string;
+  files: { path: string; sha256: string; bytes: number }[];
+}
+
+/**
+ * Payload of `launch.remote_observed`: one bounded read of the lender's
+ * Devin status line after `worker-start --on`. Evidence, never approval.
+ * `match` is null when the expectation is HOST_MANAGED (observe-only) and
+ * false when the line was unreadable for a concrete expectation.
+ */
+export interface LaunchRemoteObservedPayload {
+  attemptId: AttemptId;
+  environment: string;
+  /** Raw status-line text (bounded), or null when unreadable. */
+  modelLine: string | null;
+  /** normalizeDevinModelLabel(model part of modelLine), or null. */
+  observedModel: string | null;
+  /** HOST_MANAGED or the approved concrete Devin model id. */
+  expectedModel: string;
+  match: boolean | null;
+}
+
+/**
+ * Normalize a Devin status-line model label to a model id: trim, lowercase,
+ * collapse every run of whitespace and/or dots into a single `-`.
+ * "SWE-2 High" → "swe-2-high"; "Claude Opus 5.5 High" → "claude-opus-5-5-high".
+ * Pure; it never asserts the id exists.
+ */
+export function normalizeDevinModelLabel(display: string): string {
+  return display.trim().toLowerCase().replace(/[\s.]+/g, '-');
+}
 
 export interface JournalEvent {
   seq: number;
@@ -1203,6 +1342,18 @@ export interface WorkerLaunchSpec {
    * absent on legacy launches, which keep their prior behavior.
    */
   custody?: TerminalCustodyHooks;
+  /**
+   * Remote placement — required when `agent.site` is set, absent otherwise.
+   * The adapter launches with one `worker-start --on <environment>` and
+   * never falls back to a local lane. `reuseTerminal`/`retainTerminal` are
+   * refused for remote launches (`--on` cannot reuse a session).
+   */
+  remote?: {
+    environment: string;
+    worktree:
+      | { mode: 'new-top-level'; repoId: string; name: string }
+      | { mode: 'existing'; selector: string };
+  };
 }
 
 export type LaunchOutcome = 'started' | 'failed' | 'unknown';
@@ -1231,6 +1382,12 @@ export interface LaunchResult {
   terminalCreated?: boolean;
   /** Adapter stage that stopped a failed/unknown launch, when known. */
   failedStage?: string;
+  /** Remote-start receipt facts (remote launches only). */
+  remote?: {
+    serverRunId?: string;
+    worktreeSelector?: string;
+    worktreeCreated?: boolean;
+  };
 }
 
 /** Result of closing one exact terminal through the documented host CLI. */
@@ -1436,8 +1593,11 @@ export interface HostAdapter {
   }): Promise<Result<{ taskId: TaskId; requestId?: string }>>;
   /** Start one supervised worker attempt. See WorkerLaunchSpec docs. */
   launchWorker(input: WorkerLaunchSpec): Promise<Result<LaunchResult>>;
-  /** Observe one dispatch without consuming mail. */
-  observeWorker(input: { dispatchId: DispatchId }): Promise<Result<WorkerObservation>>;
+  /**
+   * Observe one dispatch without consuming mail. `environment` is set for
+   * remote dispatches so the adapter also reads the lender's full record.
+   */
+  observeWorker(input: { dispatchId: DispatchId; environment?: string }): Promise<Result<WorkerObservation>>;
   /** Send one bounded notification (doorbell only — content lives in artifacts). */
   sendNotification(input: {
     to: string; // "dispatch:<id>" | "run:<id>" | explicit handle
@@ -1466,8 +1626,14 @@ export interface HostAdapter {
   /**
    * OPTIONAL: close one exact terminal (`terminal close --terminal`). The
    * engine calls it only for terminals the run itself created and journaled.
+   * `environment` targets a lender terminal (`--environment <env>`).
    */
-  closeTerminal?(input: { terminalHandle: TerminalHandle }): Promise<Result<TerminalCloseResult>>;
+  closeTerminal?(input: { terminalHandle: TerminalHandle; environment?: string }): Promise<Result<TerminalCloseResult>>;
+  /**
+   * OPTIONAL: remove one lender worktree this run created and journaled
+   * (`remote.worktree created:true`). Never called for reused worktrees.
+   */
+  removeRemoteWorktree?(input: { environment: string; selector: string }): Promise<Result<{ removed: boolean }>>;
   /**
    * OPTIONAL crash-resume reconciliation: observe the state of a previously
    * recorded request id WITHOUT mutating anything. `absent` means the host
@@ -1565,6 +1731,26 @@ export interface PromptContext {
   objective: string;
   snapshotId: SnapshotId;
   config: CouncilConfig;
+  /**
+   * Remote-seat context. When present the builder emits a remote spec with
+   * no local paths (no runDir/targetRoot) — see RemotePromptContext.
+   */
+  remote?: RemotePromptContext;
+}
+
+/** What a remote seat's spec needs instead of local paths. */
+export interface RemotePromptContext {
+  /** https clone URL of the reviewed target. */
+  targetOrigin: string;
+  /** Approved reviewed commit sha to check out detached. */
+  reviewedSha: string;
+  attemptId: AttemptId;
+  /** `council/<runId>/<participantId>/<attemptId>`. */
+  artifactBranch: string;
+  /** https push URL for the orphan artifact commit. */
+  artifactRemote: string;
+  /** Discussion phases: the envelope JSON embedded verbatim (≤ envelopeBytes). */
+  inlineEnvelope?: string;
 }
 
 /**

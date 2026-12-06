@@ -40,6 +40,14 @@ const VALUE_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
 const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Own-property proof — inherited keys (constructor, toString) are not choices. */
 const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+/** Remote site id grammar (a CouncilConfig.remoteSites key — ID charset). */
+const SITE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/**
+ * Remote-only sentinel token (contracts.ts HOST_MANAGED, mirrored as a local
+ * literal so this module keeps type-only contract imports). Never a local
+ * launch token: the lender's own Devin install decides model/posture.
+ */
+const HOST_MANAGED_TOKEN = 'host-managed';
 
 // ─── Catalog types ───────────────────────────────────────────────────────────
 
@@ -48,7 +56,9 @@ export type AccountMode =
   /** The CLI's ambient sign-in/environment — never claimed as a verified identity. */
   | 'ambient'
   /** A documented named profile selector carries the identity (Codex --profile). */
-  | 'named-profile';
+  | 'named-profile'
+  /** A remote lender's own Devin install/sign-in — observed, never asserted. */
+  | 'host-managed';
 
 /** Honesty label for how well a lane is proven. Descriptive, never hashed. */
 export type CatalogVerification =
@@ -90,7 +100,43 @@ export interface CatalogEntry {
 }
 
 /** Catalog schema/semantics version. Changes only when launch semantics change. */
-export const CATALOG_VERSION = '1.0.0';
+export const CATALOG_VERSION = '1.1.0';
+
+/**
+ * The remote ("lender") seat lane: one `orchestration worker-start --on
+ * <env> --agent devin` with no model or permission flag (Orca refuses
+ * `--model` for devin; the lender starts Devin with its own posture).
+ * Remote choices therefore carry `permissionMode: "host-managed"` and a
+ * `model` that is either "host-managed" (observe-only) or a concrete Devin
+ * model id the engine VERIFIES against the lender's status line (it can
+ * never force it). Effort and profile are refused. Only agents listed here
+ * may be remote — others are `unsupported` until live-verified on a lender.
+ */
+export interface RemoteLanePolicy {
+  readonly lane: 'orca-agent';
+  readonly agents: readonly string[];
+  readonly permissionModes: readonly string[];
+  readonly modelSelection: 'host-managed-or-verified';
+  readonly hostManagedToken: string;
+  /** Descriptive; excluded from the hash. */
+  readonly verification: CatalogVerification;
+  readonly notes: readonly string[];
+}
+
+export const REMOTE_LANE: RemoteLanePolicy = Object.freeze({
+  lane: 'orca-agent',
+  agents: Object.freeze(['devin']),
+  permissionModes: Object.freeze([HOST_MANAGED_TOKEN]),
+  modelSelection: 'host-managed-or-verified',
+  hostManagedToken: HOST_MANAGED_TOKEN,
+  verification: 'live-verified',
+  notes: Object.freeze([
+    'Remote seats launch via `orchestration worker-start --on <env> --agent devin`; no --model or permission flag is emitted (Orca refuses --model for devin).',
+    'The lender starts Devin with its own posture (observed: --permission-mode bypass); permissionMode must be "host-managed".',
+    'model "host-managed" is observe-only; a concrete Devin model id is verified against the lender status line and a mismatch fails the attempt — never forced, never substituted.',
+    'A remote seat is never relaunched locally (no site substitution).',
+  ]),
+});
 
 /**
  * The shipped catalog. Keys are the AgentChoice.agent values callers write;
@@ -203,6 +249,12 @@ const okVoid = (): Result<void> => ({ ok: true, value: undefined });
  * the choice and never substitutes.
  */
 export function validateAgentChoice(choice: AgentChoice): Result<void> {
+  if (choice.site !== undefined) return validateRemoteChoice(choice);
+  if (choice.model === HOST_MANAGED_TOKEN || choice.permissionMode === HOST_MANAGED_TOKEN) {
+    return fail(catErr('unsupported',
+      `"${HOST_MANAGED_TOKEN}" is a remote-seat token — a local choice must name an explicit model and posture`,
+      { agent: choice.agent }));
+  }
   // Own-property proof on every lookup — "constructor"/"toString" pass token
   // parsing upstream but must never resolve to inherited members here.
   if (!hasOwn(AGENT_CATALOG, choice.agent)) {
@@ -248,7 +300,37 @@ export function validateAgentChoice(choice: AgentChoice): Result<void> {
   return okVoid();
 }
 
+/** Remote-lane rules (choice.site set) — see REMOTE_LANE. */
+function validateRemoteChoice(choice: AgentChoice): Result<void> {
+  const site = choice.site!;
+  if (!SITE_ID_RE.test(site)) {
+    return fail(catErr('config_invalid', `site ${JSON.stringify(site)} is not a site id token`, { agent: choice.agent }));
+  }
+  if (!REMOTE_LANE.agents.includes(choice.agent)) {
+    return fail(catErr('unsupported',
+      `agent ${JSON.stringify(choice.agent)} has no verified remote lane (remote seats support: ${REMOTE_LANE.agents.join(', ')})`,
+      { agent: choice.agent, site, supported: REMOTE_LANE.agents }));
+  }
+  if (!REMOTE_LANE.permissionModes.includes(choice.permissionMode)) {
+    return fail(catErr('unsupported',
+      `remote permissionMode must be "${HOST_MANAGED_TOKEN}" — the lender decides the posture; got ${JSON.stringify(choice.permissionMode)}`,
+      { agent: choice.agent, site, postures: REMOTE_LANE.permissionModes }));
+  }
+  if (choice.model !== HOST_MANAGED_TOKEN && !VALUE_TOKEN_RE.test(choice.model)) {
+    return fail(catErr('config_invalid', `model ${JSON.stringify(choice.model)} is not a safe model id`, { agent: choice.agent, site }));
+  }
+  if (choice.effort !== undefined) {
+    return fail(catErr('unsupported', 'remote seats have no effort selector — refusing rather than ignoring', { agent: choice.agent, site }));
+  }
+  if (choice.profile !== undefined) {
+    return fail(catErr('unsupported', 'remote seats have no named-profile selector — refusing rather than ignoring', { agent: choice.agent, site }));
+  }
+  return okVoid();
+}
+
 export interface ResolvedLaunch {
+  /** Local argv lane (`terminal create --command` + worker-start). */
+  lane: 'argv';
   /** Fixed argv fragment list — compose with spaces into `terminal create --command`. */
   command: readonly string[];
   /** Agent identity the readiness check must observe on the terminal. */
@@ -268,6 +350,13 @@ export interface ResolvedLaunch {
  * unvalidated text.
  */
 export function resolveAgentLaunch(choice: AgentChoice): Result<ResolvedLaunch> {
+  // A remote choice has no local argv lane: refusing here guarantees no
+  // existing local call site can ever turn a remote seat into a local launch.
+  if (choice.site !== undefined) {
+    return fail(catErr('unsupported',
+      `choice for site ${JSON.stringify(choice.site)} is remote — it has no local argv lane (use resolveSeatLaunch); a remote seat is never launched locally`,
+      { agent: choice.agent, site: choice.site }));
+  }
   const v = validateAgentChoice(choice);
   if (!v.ok) return fail(v.error);
   const entry = AGENT_CATALOG[choice.agent]!;
@@ -283,10 +372,46 @@ export function resolveAgentLaunch(choice: AgentChoice): Result<ResolvedLaunch> 
   return {
     ok: true,
     value: {
+      lane: 'argv',
       command,
       expectedAgent: entry.agent,
       verification: entry.verification,
       accountMode: choice.profile !== undefined ? 'named-profile' : 'ambient',
+    },
+  };
+}
+
+/** Resolved remote seat launch — no argv: one `worker-start --on` with `--agent`. */
+export interface ResolvedRemoteLaunch {
+  lane: 'orca-agent';
+  agent: 'devin';
+  /** Agent identity the remote record must report. */
+  expectedAgent: string;
+  accountMode: 'host-managed';
+  /** HOST_MANAGED (observe-only) or the concrete Devin model id to verify. */
+  expectedModel: string;
+  site: string;
+  verification: CatalogVerification;
+}
+
+/**
+ * Resolve any approved seat choice: local choices to their argv template
+ * (exactly resolveAgentLaunch), remote choices to the orca-agent lane.
+ */
+export function resolveSeatLaunch(choice: AgentChoice): Result<ResolvedLaunch | ResolvedRemoteLaunch> {
+  if (choice.site === undefined) return resolveAgentLaunch(choice);
+  const v = validateRemoteChoice(choice);
+  if (!v.ok) return fail(v.error);
+  return {
+    ok: true,
+    value: {
+      lane: 'orca-agent',
+      agent: 'devin',
+      expectedAgent: choice.agent,
+      accountMode: 'host-managed',
+      expectedModel: choice.model,
+      site: choice.site,
+      verification: REMOTE_LANE.verification,
     },
   };
 }
@@ -312,6 +437,14 @@ export interface CatalogDescription {
   verification: CatalogVerification;
   summary: string;
   notes: readonly string[];
+  /** The remote seat lane for this agent (`site` choices), or null when it has none. */
+  remoteLane: {
+    lane: 'orca-agent';
+    permissionModes: readonly string[];
+    modelSelection: 'host-managed-or-verified';
+    verification: CatalogVerification;
+    notes: readonly string[];
+  } | null;
 }
 
 /** Stable, sorted catalog listing for `council catalog --json`. */
@@ -329,6 +462,15 @@ export function describeCatalog(): readonly CatalogDescription[] {
     verification: e.verification,
     summary: e.summary,
     notes: e.notes,
+    remoteLane: REMOTE_LANE.agents.includes(e.agent)
+      ? {
+          lane: REMOTE_LANE.lane,
+          permissionModes: REMOTE_LANE.permissionModes,
+          modelSelection: REMOTE_LANE.modelSelection,
+          verification: REMOTE_LANE.verification,
+          notes: REMOTE_LANE.notes,
+        }
+      : null,
   }));
 }
 
@@ -370,7 +512,14 @@ function policyProjection(): unknown {
       permissionModes: e.permissionModes,
     };
   }
-  return { catalogVersion: CATALOG_VERSION, agents };
+  const remote = {
+    lane: REMOTE_LANE.lane,
+    agents: REMOTE_LANE.agents,
+    permissionModes: REMOTE_LANE.permissionModes,
+    modelSelection: REMOTE_LANE.modelSelection,
+    hostManagedToken: REMOTE_LANE.hostManagedToken,
+  };
+  return { catalogVersion: CATALOG_VERSION, agents, remote };
 }
 
 /**
