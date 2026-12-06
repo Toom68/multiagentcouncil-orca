@@ -147,10 +147,20 @@ manifest), resolves and validates the config, writes `meta.json` (including
 It also captures the **progress-wake recipient** — the initiating
 orchestrator's mail target — into `progress/recipient.json` BEFORE any
 supervisor binding exists, so stage notices keep reaching you even if the
-supervisor identity later changes (see "Progress wakes" below).
-`--notify <target>` records an explicit mail target instead of the
-caller-derived one; `start-supervisor --notify` does the same before its
-binding work, and the first durable target wins thereafter.
+supervisor identity later changes (see "Progress wakes" below). Capture
+order: `--notify <target>` records an explicit target; otherwise the
+caller's bound Orca Run (a read-only `orchestration run-current`) becomes
+`run:<id>` with the caller terminal (`ORCA_TERMINAL_HANDLE`) kept as
+fallback — or, with no bound Run, the `term_…` terminal alone.
+`start-supervisor`, `approve`, and `status` re-attempt capture while none
+is persisted (or when `--notify` is passed); the first durable target
+wins, a terminal recipient is upgraded once to a caller Run, and only an
+explicit target overrides thereafter. Verify it in the output: JSON
+`notifyRecipient.captured` (`.recipient` / `.fallback`) or the human
+`wake recipient:` line — a top-level `wakeWarning` means nothing was
+persisted and the council will NOT notify you; record a target with
+`council status --run <runDir> --notify <target>` or watch `council
+status` yourself.
 
 **Fresh runs require an explicit, complete staff.** `--config` must carry
 `staff.organiser`, `staff.scribe`, and `staff.supervisor` — each an
@@ -219,7 +229,7 @@ never close terminals the council did not create.
 ### `council start-supervisor` — launch the dedicated supervisor worker
 
 ```text
-council start-supervisor --run <runDir> [--wait-ms <n>] [--replace] --json
+council start-supervisor --run <runDir> [--wait-ms <n>] [--notify <target>] [--replace] --json
 ```
 
 Creates the supervisor's Orca Task from `prompts/supervisor.md`, opens a
@@ -401,7 +411,7 @@ intent. Nothing is ever reset, erased, or retried blindly.
 ### `council approve` — the enforceable gate
 
 ```text
-council approve --run <runDir> --roster <file> [--note "<text>"] --json
+council approve --run <runDir> --roster <file> [--note "<text>"] [--notify <target>] --json
 ```
 
 Validates your `roster.approved.json`, which is a **wrapper object**, not a
@@ -443,10 +453,14 @@ primary-side progress mail to the initiating orchestrator, not the
 supervisor. When you drive `advance` manually there is no separate
 supervisor — your next call is the wake.
 
+Like `init`, `start-supervisor`, and `status`, `approve` also re-attempts
+wake-recipient capture (`--notify` overrides) and reports
+`notifyRecipient` plus a top-level `wakeWarning` when nothing persists.
+
 ### `council status` — observability
 
 ```text
-council status --run <runDir> --json
+council status --run <runDir> [--notify <target>] --json
 ```
 
 Prints the run status, per-participant status and active attempt (with
@@ -475,9 +489,19 @@ missing-after-use — the delivery counters are then placeholders, never
 evidence of zero sends**; `outboxError` names the read failure
 (`<code>: <message>`). A genuinely-new run reads `outboxState:'ok'` with
 zero counters — distinguishable from corruption. The human output carries
-the same diagnosis on its `wake:` line. Read-only: `status` never
-captures a recipient, creates files, takes locks, rebuilds the outbox,
-sends mail, or spawns the helper.
+the same diagnosis on its `wake:` line.
+
+The at-a-glance `notifyState` block summarizes the persisted wake target:
+`notify` (`run:…` | `term_…` | `none`), `fallback`, `source`,
+`deliveries` (total/sent/unknown/refused/sending/fallback), and
+`outboxState` — mirrored on the human `notify:` line. Whenever NO
+recipient is persisted a top-level `wakeWarning` (JSON) and `WARNING:`
+human line state that the council will not notify you; record a target
+with `--notify <target>` (your own `term_…` handle, a `run:<id>`, or a
+`dispatch:<id>`). `status` re-attempts capture only while none is
+persisted or when `--notify` is passed — the only file it may write is
+`progress/recipient.json`; it never sends mail, rebuilds the outbox,
+takes the run lock, or spawns the helper.
 
 ### `council tail` — journal inspection
 
@@ -599,11 +623,14 @@ otherwise-silent stages (~every 2 minutes while a stage runs). Subject form:
 participant/attempt counts, launch consumption, elapsed/stage age, the next
 action, and report paths on finish — never worker-liveness claims.
 
-- The recipient is captured into `progress/recipient.json` at `init` (or
-  overridden explicitly with `init`/`start-supervisor --notify <target>`)
-  **before** any supervisor binding exists — the first durable target
-  wins; a run with no recipient file gets no stage mail (legacy runs
-  included).
+- The recipient is captured into `progress/recipient.json` **before** any
+  supervisor binding exists — attempted at `init` and again at
+  `start-supervisor`/`approve`/`status` while none is persisted: explicit
+  `--notify <target>` → the caller's bound Run (`run:<id>`, the caller
+  terminal kept as `fallbackTo`) → the caller `term_…` alone. The first
+  durable target wins (a terminal recipient upgrades once to a caller Run;
+  only `--notify` overrides) — a run with no recipient file gets no stage
+  mail and surfaces `wakeWarning` (legacy runs included).
 - Notices are deduplicated by durable intent and carry their own bounded
   send budgets (default `stageMax:48` / `heartbeatMax:90`) — a repeated
   stage does not re-mail; `unknown` delivery outcomes stay visible rather
@@ -611,7 +638,12 @@ action, and report paths on finish — never worker-liveness claims.
   `refused_final`. Delivery states are `sent | unknown | sending |
   refused | refused_final | invalid_recipient` — `sending` is custody in
   flight or crashed mid-send (possibly landed), never re-attempted
-  automatically.
+  automatically. A proven non-delivery to the primary
+  (`refused`/`refused_final`/`invalid_recipient`) earns exactly ONE extra
+  journaled send to the recorded `fallbackTo` (its own
+  `<intent>#fallback` intent, deduplicated like any other); `unknown` and
+  `sending` outcomes are never resent anywhere. The fallback path is
+  implemented and fixture-tested — not yet live-verified against Orca.
 - Sends are drained **outside the Store lock** after the transition is
   durable, so a hung send never serializes council mutations. Drain
   bounds: 15 s per-send timeout, 5 s outbox-lock wait; a non-terminal

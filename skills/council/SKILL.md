@@ -87,6 +87,19 @@ posture remains materially uncertain. Genuine user-local preferences are valid;
 they are not package defaults. Honor already-given authorization — do not
 re-ask. See `references/selection.md` for choice shapes and per-lane notes.
 
+**Ask the permission posture by default.** In that same selection
+conversation — one round of questions, never two — ask the user once whether
+all council agents should run in `bypass`: bypass auto-approves every tool
+action, and reviewers cannot edit the reviewed project anyway (the council
+forbids writes), so approval prompts mostly burn tokens and stall seats.
+Recommend `bypass` for routine councils; a stricter posture is the
+alternative. Apply the answer consistently to organiser/scribe/supervisor and
+every seat as each lane's catalog `permissionMode` token — it sits inside the
+approval binding, so the roster approval shows it. If declined, use each
+lane's documented default/auto posture and record what was used. Choices the
+user already pinned (config file or explicit request) are not re-asked — the
+question only fills what they left open.
+
 Lane preconditions are part of the choice: the `claude` lane needs a
 **logged-in Claude Code** on the host (`claude auth status` — a logged-out
 terminal stalls at first-run setup and fails readiness: a seat then fails
@@ -137,6 +150,11 @@ validation instead of silently defaulting.
 ```text
 node "<SKILL_DIR>/scripts/council.mjs" doctor --config <file> --json        # readiness preflight
 node "<SKILL_DIR>/scripts/council.mjs" init --objective <objective-file> --target <path> --config <file> --json
+# CHECK notifyRecipient.captured — expect true (.recipient = primary target,
+# .fallback if any). A top-level wakeWarning means no wake recipient: the
+# council will NOT wake you — fix with `--notify <target>` (on init, approve
+# or status) or warn the user they must watch `council status` themselves.
+# Councils are long; you are woken by stage mail, never by polling.
 node "<SKILL_DIR>/scripts/council.mjs" start-supervisor --run <runDir> --json
 # CHECK THE JSON: ok:true exit 0 can still mean outcome:"paused" —
 # require outcome:"launched" + supervisorStarted:true before waiting.

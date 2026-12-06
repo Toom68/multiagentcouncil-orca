@@ -20,6 +20,7 @@
     "runMs": 86400000,
     "graceMs": 1800000
   },
+  "_comment": "permissionMode is a per-lane posture token from the catalog — e.g. \"bypass\" auto-approves every tool action (devin→dangerous, claude→bypassPermissions, codex→danger-full-access + ask-for-approval never); stricter postures: devin auto/accept-edits/smart, claude default/auto/plan/accept-edits, codex auto/read-only",
   "staff": {
     "organiser":    { "agent": "<agent lane>", "model": "<model id>", "permissionMode": "<posture token>" },
     "scribe":       { "agent": "<agent lane>", "model": "<model id>", "permissionMode": "<posture token>" },

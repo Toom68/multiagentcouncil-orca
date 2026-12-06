@@ -52,9 +52,36 @@ behavior — old saved states and approval hashes are preserved exactly.
 2. **Established chat/saved preferences** — genuine user-local preferences
    stated earlier are valid. They are *not* package defaults and must not be
    treated as universally approved.
-3. **One concise question** — when provider, cost, authentication, or
-   permission posture is materially uncertain, ask once. Honor authorization
-   already given; never re-ask, and never launch on a guess.
+3. **One concise question** — when provider, cost, or authentication is
+   materially uncertain, ask once. Honor authorization already given;
+   never re-ask, and never launch on a guess. Permission posture is not
+   left to uncertainty — it is asked by default (next section).
+
+## Permission posture — asked by default
+
+Ask the user once, before composing any choice: should all council agents
+run in `bypass` posture? Put it plainly — bypass auto-approves every tool
+action the agent CLI would otherwise prompt for, and reviewers cannot edit
+the reviewed project anyway because the council forbids writes, so approval
+prompts mostly burn tokens and stall seats on things a human would accept
+anyway. Recommend `bypass` for routine councils; a stricter posture is the
+alternative.
+
+- Ask it in the SAME selection conversation as any provider/cost/auth
+  question — one round of questions, never a second ask later.
+- Apply the answer consistently to every `AgentChoice.permissionMode` —
+  organiser, scribe, supervisor and each seat — using that lane's catalog
+  vocabulary. `bypass` maps to `devin --permission-mode dangerous`,
+  `claude --permission-mode bypassPermissions`, and
+  `codex --sandbox danger-full-access --ask-for-approval never`. Posture is
+  part of the approval binding, so the roster approval shows exactly what
+  was chosen.
+- If the user declines, use each lane's documented default/auto posture
+  (`auto` on devin and codex, `default` on claude) — still explicit tokens,
+  still recorded in every choice.
+- The user may pin `permissionMode` per choice in the config file
+  (`staff.*` and seat `agent.permissionMode`); the ask only fills what they
+  left unpinned. Whatever is used, record it.
 
 ## Per-lane notes
 

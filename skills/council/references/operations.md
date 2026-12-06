@@ -317,10 +317,12 @@ the messages say so.
 Mechanics, honestly:
 
 - The wake recipient is persisted explicitly at
-  `<runDir>/progress/recipient.json` (`{to, source, recordedAt}`) BEFORE any
-  supervisor binding change — the first durable target wins; a run with no
-  recipient file gets no stage mail (legacy runs included), and `status`
-  reports what is recorded.
+  `<runDir>/progress/recipient.json` (`{to, source, recordedAt,
+  fallbackTo?}`) BEFORE any supervisor binding change — capture is
+  attempted automatically at `init`, `start-supervisor`, `approve`, and
+  `status` (see "Wake delivery" below); the first durable target wins; a
+  run with no recipient file gets no stage mail (legacy runs included), and
+  `status` reports what is recorded.
 - Notices are deduplicated by durable intent — a repeated stage does not
   re-mail you; `unknown` delivery outcomes are kept visible, never
   blind-retried. Stage/heartbeat sends have their own bounded budgets
@@ -341,6 +343,40 @@ Mechanics, honestly:
   (`running`/`starting`/`stale`/`dead`/`exited`/`none`): a dead helper or
   unavailable outbox is a visibility gap to report, never claimed as
   guaranteed delivery.
+
+## Wake delivery — recipient capture and fallback
+
+Stage mail only reaches you while a wake recipient is persisted. Capture is
+attempted automatically at `init`, `start-supervisor`, `approve`, and
+`status` (status re-captures only while none is persisted, or when
+`--notify` is passed). Resolution order: an explicit `--notify <target>` →
+the caller's bound Orca Run via a read-only `orchestration run-current`
+(an unresolvable read is ignored) → `ORCA_TERMINAL_HANDLE`. Bound to a Run,
+the primary is `run:<runId>` and the terminal is kept as `fallbackTo`;
+unbound, the `term_…` handle is captured alone. The first durable target
+wins — a captured terminal is upgraded once to a caller Run when a later
+capture supplies one; only an explicit `--notify` overrides thereafter.
+Self-targets (the council's own child Run, the supervisor terminal,
+council dispatches) are refused at capture and re-validated at every send.
+
+- **Confirm at init**: JSON `notifyRecipient.captured` should be `true` —
+  `.recipient` is the primary target, `.fallback` the optional fallback;
+  the human output prints `wake recipient: …`. A top-level `wakeWarning`
+  (plus a `WARNING:` human line) means nothing persisted — the council will
+  NOT wake you.
+- **Check later**: `status --json` → `notifyState.notify`
+  (`run:…`/`term_…`/`none`), `.fallback`, `.source`, `.deliveries`
+  (includes a `fallback` count), `.outboxState`; the human `notify:` line
+  shows the same pair.
+- **No recipient?** Record one with `council status --run <runDir> --notify
+  <target>` — your own `term_…` handle, a `run:<id>`, or a `dispatch:<id>`
+  — or keep watching `council status` yourself; the warning says the same.
+- **Fallback send**: only a proven non-delivery to the primary
+  (`refused` / `refused_final` / `invalid_recipient`) earns exactly ONE
+  extra journaled send to `fallbackTo` — its own `<intent>#fallback`
+  intent, deduplicated like any other. `unknown` and `sending` outcomes are
+  never resent anywhere. Implemented and fixture-tested; the fallback path
+  has NOT been verified against a live Orca.
 
 ## Cancellation
 

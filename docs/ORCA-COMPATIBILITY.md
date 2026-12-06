@@ -327,3 +327,11 @@ are evidence-only and are never retry-requested.
     unverified — they read as `inconclusive`, not `unsubmitted`, so they
     warn instead of nudging. The probe + single bare Enter ran live on a
     scratch Devin terminal and inside a live council on Devin lanes only.
+12. **Wake-recipient capture and fallback (implemented, fixture-tested —
+    not live-verified).** `init`/`start-supervisor`/`approve`/`status`
+    always attempt recipient capture (explicit `--notify` → bound
+    `run:<id>` via `run-current` → `ORCA_TERMINAL_HANDLE`, the second-best
+    address kept as `fallbackTo`); a proven non-delivery to the primary
+    earns exactly one journaled `<intent>#fallback` send to the fallback —
+    `unknown`/`sending` outcomes are never resent. Not yet exercised
+    against a live Orca.
