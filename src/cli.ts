@@ -598,6 +598,21 @@ function requireDedicatedSupervisor(state: CouncilState, handle: string | undefi
 // Every call is non-fatal to the command carrying it: a progress failure is
 // reported honestly, never allowed to corrupt the lifecycle step itself.
 
+interface RecipientSelf {
+  orcaRunId?: string;
+  supervisorHandle?: string;
+  councilDispatchIds?: string[];
+  councilTerminalHandles?: string[];
+}
+
+interface NotifyCapture {
+  captured: boolean;
+  recipient?: string;
+  fallback?: string;
+  changed?: boolean;
+  reason?: string;
+}
+
 /**
  * Persist the initiating orchestrator's wake recipient BEFORE any binding
  * mutation; first durable target wins, explicit override replaces. Never
@@ -608,8 +623,8 @@ async function captureRecipientBest(input: {
   to?: string;
   callerHandle?: string;
   callerRunId?: string;
-  self?: { orcaRunId?: string; supervisorHandle?: string; councilDispatchIds?: string[] };
-}): Promise<{ captured: boolean; recipient?: string; changed?: boolean; reason?: string }> {
+  self?: RecipientSelf;
+}): Promise<NotifyCapture> {
   try {
     const r = await progress.captureRecipient({
       runDir: input.runDir,
@@ -622,15 +637,98 @@ async function captureRecipientBest(input: {
               orcaRunId: input.self.orcaRunId ?? null,
               supervisorHandle: input.self.supervisorHandle ?? null,
               councilDispatchIds: input.self.councilDispatchIds ?? [],
+              councilTerminalHandles: input.self.councilTerminalHandles ?? [],
             },
           }
         : {}),
     });
     if (!r.ok) return { captured: false, reason: r.error.message };
-    return { captured: true, recipient: r.value.recipient.to, changed: r.value.changed };
+    return {
+      captured: true,
+      recipient: r.value.recipient.to,
+      ...(r.value.recipient.fallbackTo !== undefined ? { fallback: r.value.recipient.fallbackTo } : {}),
+      changed: r.value.changed,
+    };
   } catch (e) {
     return { captured: false, reason: `captureRecipient threw: ${e instanceof Error ? e.message : String(e)}` };
   }
+}
+
+/** Identities a wake recipient must never resolve to, from persisted state. */
+function recipientSelfFor(state: CouncilState): RecipientSelf {
+  const attempts = state.participants.flatMap((p) => p.attempts);
+  return {
+    orcaRunId: state.orcaRunId ?? undefined,
+    supervisorHandle: state.supervisor?.terminalHandle,
+    councilDispatchIds: [
+      ...(state.supervisor !== null && state.supervisor.dispatchId !== null ? [state.supervisor.dispatchId] : []),
+      ...attempts.map((a) => a.dispatchId).filter((d): d is string => d !== null),
+    ],
+    councilTerminalHandles: attempts
+      .map((a) => a.terminalHandle)
+      .filter((h): h is string => typeof h === 'string' && h.length > 0),
+  };
+}
+
+/**
+ * Always-attempt wake capture (init / approve / status): explicit target →
+ * caller's bound Run via read-only `orchestration run-current` (attempted
+ * whenever the Orca CLI resolves; an unresolvable/failed read is cheap and
+ * ignored) → caller terminal handle (ORCA_TERMINAL_HANDLE). First durable
+ * target wins; explicit overrides. Without any evidence nothing is touched
+ * on disk.
+ */
+async function captureCallerRecipient(input: {
+  runDir: string;
+  to?: string;
+  self?: RecipientSelf;
+}): Promise<NotifyCapture> {
+  const cur = await tryOrcaCli(['orchestration', 'run-current', '--json'], 20_000);
+  let callerRunId = cur.ok ? extractRunId(cur.value) ?? undefined : undefined;
+  if (callerRunId !== undefined && callerRunId === input.self?.orcaRunId) callerRunId = undefined; // never the child Run
+  const callerHandle = process.env.ORCA_TERMINAL_HANDLE;
+  if (input.to === undefined && callerRunId === undefined && (callerHandle === undefined || callerHandle.length === 0)) {
+    return {
+      captured: false,
+      reason: `no wake evidence — no --notify target, no bound Orca Run (run-current: ${cur.ok ? 'none' : 'unavailable'}) and no ORCA_TERMINAL_HANDLE`,
+    };
+  }
+  return captureRecipientBest({
+    runDir: input.runDir,
+    ...(input.to !== undefined ? { to: input.to } : {}),
+    ...(callerHandle !== undefined && callerHandle.length > 0 ? { callerHandle } : {}),
+    ...(callerRunId !== undefined ? { callerRunId } : {}),
+    ...(input.self !== undefined ? { self: input.self } : {}),
+  });
+}
+
+/**
+ * The prominent no-wake signal: present only when NO recipient is persisted
+ * after every capture attempt (an unreadable recipient file counts as none).
+ */
+async function wakeWarningFor(runDir: string): Promise<string | undefined> {
+  try {
+    const r = await progress.loadRecipient(runDir);
+    if (r.ok && r.value !== null) return undefined;
+  } catch {
+    /* unreadable → warn */
+  }
+  return `no wake recipient — this council will not notify you; pass --notify <target> or watch \`council status --run ${cmdToken(runDir)}\``;
+}
+
+/** True only when the recipient file reads cleanly as absent/unset. */
+async function recipientAbsent(runDir: string): Promise<boolean> {
+  try {
+    const r = await progress.loadRecipient(runDir);
+    return r.ok && r.value === null;
+  } catch {
+    return false;
+  }
+}
+
+function describeNotify(n: NotifyCapture): string {
+  if (n.recipient === undefined) return `none captured${n.reason !== undefined ? ` (${n.reason})` : ''}`;
+  return `${n.recipient}${n.fallback !== undefined ? ` (fallback ${n.fallback})` : ''}`;
 }
 
 /**
@@ -885,26 +983,12 @@ async function cmdInit(argv: readonly string[]): Promise<{ payload: Record<strin
   // Wake recipient: the initiating orchestrator is the CALLER — capture its
   // bound Run (or an explicit --notify target) BEFORE any supervisor binding
   // exists, so lifecycle stage wakes keep reaching the primary even if the
-  // supervisor identity is later replaced. Read-only run-current is only
-  // attempted inside Orca; a recipient is never invented or derived later
-  // from the dedicated supervisor's own context.
-  let notifyRecipient: { captured: boolean; recipient?: string; changed?: boolean; reason?: string } = {
-    captured: false,
-    reason: 'skipped — no Orca terminal identity and no --notify target',
-  };
-  if (notifyFlag !== undefined || process.env.ORCA_TERMINAL_HANDLE !== undefined) {
-    let callerRunId: string | undefined;
-    if (process.env.ORCA_TERMINAL_HANDLE !== undefined) {
-      const cur = await tryOrcaCli(['orchestration', 'run-current', '--json']);
-      callerRunId = cur.ok ? extractRunId(cur.value) ?? undefined : undefined;
-    }
-    notifyRecipient = await captureRecipientBest({
-      runDir,
-      to: notifyFlag,
-      callerHandle: process.env.ORCA_TERMINAL_HANDLE,
-      callerRunId,
-    });
-  }
+  // supervisor identity is later replaced. Read-only run-current is
+  // attempted whenever the Orca CLI resolves (not only with a terminal
+  // identity); a recipient is never invented or derived later from the
+  // dedicated supervisor's own context.
+  const notifyRecipient = await captureCallerRecipient({ runDir, to: notifyFlag });
+  const wakeWarning = await wakeWarningFor(runDir);
   const initializedWake = await notifyProgress(runDir, { kind: 'stage', status: 'initialized' });
 
   return {
@@ -917,6 +1001,7 @@ async function cmdInit(argv: readonly string[]): Promise<{ payload: Record<strin
       supervisorSpec: 'prompts/supervisor.md',
       advanceCommand,
       notifyRecipient,
+      ...(wakeWarning !== undefined ? { wakeWarning } : {}),
       ...(initializedWake !== null ? { initializedWake } : {}),
       hint: 'launch the supervisor worker with `council start-supervisor --run <runDir>` or per skills/council/SKILL.md, then let it drive `council supervise --advance`',
     },
@@ -927,7 +1012,8 @@ async function cmdInit(argv: readonly string[]): Promise<{ payload: Record<strin
       `  seats:     ${config.participants} reviewers from ${config.requestedPerspectives} perspectives`,
       `  budget:    maxLaunches ${config.maxLaunches} (floor ${meta.launchBudgetFloor})`,
       `  leanMcp:   ${config.leanMcp === true ? 'on — .devin stubs will be generated in the worker worktree before the first Devin launch and restored at cleanup' : 'off (opt-in: set "leanMcp": true in the config to slim Devin-lane worker sessions)'}`,
-      `  wake recipient: ${notifyRecipient.recipient ?? `none captured${notifyRecipient.reason !== undefined ? ` (${notifyRecipient.reason})` : ''}`}`,
+      `  wake recipient: ${describeNotify(notifyRecipient)}`,
+      ...(wakeWarning !== undefined ? [`WARNING: ${wakeWarning}`] : []),
       `  supervisor spec written to prompts/supervisor.md`,
       `next: council start-supervisor --run <runDir>  (or launch it manually per skills/council/SKILL.md)`,
     ].join('\n'),
@@ -1331,17 +1417,10 @@ async function cmdSupervise(argv: readonly string[]): Promise<{ payload: Record<
   // binding is the parent it was started under; a manual driver's own bound
   // Run is the caller's. Captured here — before engine.advance may create the
   // child Run — still precedes every binding mutation it could affect.
+  // A dedicated supervisor IS this terminal: never a recipient or fallback.
   const selfCtx = {
-    orcaRunId: state.orcaRunId ?? undefined,
-    supervisorHandle: state.supervisor?.terminalHandle,
-    councilDispatchIds: [
-      ...(state.supervisor?.dispatchId !== null && state.supervisor?.dispatchId !== undefined
-        ? [state.supervisor.dispatchId]
-        : []),
-      ...state.participants.flatMap((p) =>
-        p.attempts.map((a) => a.dispatchId).filter((d): d is string => d !== null),
-      ),
-    ],
+    ...recipientSelfFor(state),
+    ...(dedicated && handle !== undefined ? { supervisorHandle: handle } : {}),
   };
   const recipientNow = await readProgressStatus(runDir);
   const hasRecipient =
@@ -1845,10 +1924,12 @@ async function cmdApprove(argv: readonly string[]): Promise<{ payload: Record<st
     run: { type: 'string' },
     roster: { type: 'string' },
     note: { type: 'string' },
+    notify: { type: 'string' },
   });
   const runDir = reqStr(v, 'run', '--run <runDir>');
   const rosterPath = reqStr(v, 'roster', '--roster <file>');
   const note = optStr(v, 'note');
+  const notifyFlag = optStr(v, 'notify');
 
   const { store, engine } = makeEngine(runDir);
   const state = await loadRun(store);
@@ -1875,6 +1956,11 @@ async function cmdApprove(argv: readonly string[]): Promise<{ payload: Record<st
   // or the persisted record fails schema validation. The approver identity
   // stays intact: truncation can only ever eat into the note tail.
   const approver = (note === undefined ? baseApprover : `${baseApprover} — ${note}`).slice(0, 128);
+
+  // Wake recipient (approver is the initiating orchestrator's side): capture
+  // BEFORE the engine's own approval wake so it reaches a fresh recipient.
+  const notifyRecipient = await captureCallerRecipient({ runDir, to: notifyFlag, self: recipientSelfFor(state) });
+  const wakeWarning = await wakeWarningFor(runDir);
 
   const res = unwrap(await engine.approve({ roster, approver }));
 
@@ -1929,6 +2015,8 @@ async function cmdApprove(argv: readonly string[]): Promise<{ payload: Record<st
       supervisor: state.supervisor,
       supervisorWake,
       ...(approvalWake !== null ? { approvalWake } : {}),
+      notifyRecipient,
+      ...(wakeWarning !== undefined ? { wakeWarning } : {}),
       ...(res.warnings !== undefined && res.warnings.length > 0 ? { warnings: res.warnings } : {}),
       wakeCommand,
       note:
@@ -1947,6 +2035,8 @@ async function cmdApprove(argv: readonly string[]): Promise<{ payload: Record<st
       wakeCommand !== null
         ? `  fallback (only if the active supervisor has not resumed): ${wakeCommand}`
         : `  no supervisor dispatch recorded — your next \`council supervise --advance\` is the wake`,
+      `  wake recipient: ${describeNotify(notifyRecipient)}`,
+      ...(wakeWarning !== undefined ? [`WARNING: ${wakeWarning}`] : []),
       ...(res.warnings ?? []).map((w) => `  warning: ${w}`),
     ].join('\n'),
   };
@@ -1955,11 +2045,20 @@ async function cmdApprove(argv: readonly string[]): Promise<{ payload: Record<st
 // ─── council status ──────────────────────────────────────────────────────────
 
 async function cmdStatus(argv: readonly string[]): Promise<{ payload: Record<string, unknown>; human: string }> {
-  const v = parseFlags('status', argv, { run: { type: 'string' } });
+  const v = parseFlags('status', argv, { run: { type: 'string' }, notify: { type: 'string' } });
   const runDir = reqStr(v, 'run', '--run <runDir>');
+  const notifyFlag = optStr(v, 'notify');
   const { store, engine } = makeEngine(runDir);
   const state = await loadRun(store);
   const st = unwrap(await engine.status());
+  // Wake capture attempt — the ONLY write status may make, and only through
+  // the progress capture semantics: when no recipient is persisted yet (or
+  // an explicit --notify is given). Without --notify a persisted recipient
+  // is never touched.
+  const needsCapture = notifyFlag !== undefined || (await recipientAbsent(runDir));
+  const notifyCapture = needsCapture
+    ? await captureCallerRecipient({ runDir, to: notifyFlag, self: recipientSelfFor(state) })
+    : null;
   // Everything below is READ-ONLY: persisted state/journal plus documented
   // read receipts (terminal show / worker-show / progress status). Status
   // never mutates the run, never rebinds the host, and never starts helpers.
@@ -2209,7 +2308,17 @@ async function cmdStatus(argv: readonly string[]): Promise<{ payload: Record<str
         ? `status read failed — ${progress.error}`
         : progress.outboxState === 'unavailable'
           ? `outbox UNAVAILABLE (${progress.outboxError ?? 'unreadable'}) — delivery counts are placeholders, NOT evidence of zero sends`
-          : `${progress.recipient !== null ? `→ ${progress.recipient.to}` : 'no recipient captured'} · ${progress.deliveries.sent}/${progress.deliveries.total} sent${progress.deliveries.unknown > 0 ? `, ${progress.deliveries.unknown} unverified` : ''}${progress.deliveries.refused > 0 ? `, ${progress.deliveries.refused} refused` : ''} · helper ${progress.helper.state}${progress.helper.lastSendOutcome !== undefined ? ` (last send ${progress.helper.lastSendOutcome})` : ''}`;
+          : `${progress.recipient !== null ? `→ ${progress.recipient.to}` : 'no recipient captured'} · ${progress.deliveries.sent}/${progress.deliveries.total} sent${progress.deliveries.unknown > 0 ? `, ${progress.deliveries.unknown} unverified` : ''}${progress.deliveries.refused > 0 ? `, ${progress.deliveries.refused} refused` : ''}${progress.deliveries.fallback > 0 ? `, ${progress.deliveries.fallback} via fallback` : ''} · helper ${progress.helper.state}${progress.helper.lastSendOutcome !== undefined ? ` (last send ${progress.helper.lastSendOutcome})` : ''}`;
+  // Persisted notify state at a glance: `run:…` | `term_…` | `none`.
+  const persistedRecipient = progress !== null && !('error' in progress) ? progress.recipient : null;
+  const notifyState = {
+    notify: persistedRecipient?.to ?? 'none',
+    fallback: persistedRecipient?.fallbackTo ?? null,
+    source: persistedRecipient?.source ?? null,
+    deliveries: progress !== null && !('error' in progress) ? progress.deliveries : null,
+    outboxState: progress !== null && !('error' in progress) ? progress.outboxState : 'unavailable',
+  };
+  const wakeWarning = persistedRecipient === null ? await wakeWarningFor(runDir) : undefined;
   return {
     payload: {
       runId: state.runId,
@@ -2237,6 +2346,9 @@ async function cmdStatus(argv: readonly string[]): Promise<{ payload: Record<str
         progress !== null
           ? progress
           : { recipient: null, note: 'progress module unavailable — delivery/helper state unverifiable' },
+      notifyState,
+      ...(notifyCapture !== null ? { notifyCapture } : {}),
+      ...(wakeWarning !== undefined ? { wakeWarning } : {}),
       integrity,
       orcaRunId: state.orcaRunId,
       runDir,
@@ -2249,7 +2361,9 @@ async function cmdStatus(argv: readonly string[]): Promise<{ payload: Record<str
       `  budget:     ${st.consumption.launches}/${state.config.maxLaunches} launches, ${st.consumption.mailSent} mail`,
       `  approval:   ${st.approvalHash ?? 'none'}`,
       `  supervisor: ${state.supervisor === null ? 'none recorded' : `${state.supervisor.terminalHandle} — ${supervisorHealth.probe}${typeof supervisorHealth.dispatch === 'string' ? `, dispatch ${supervisorHealth.dispatch}` : ''}`}`,
+      `  notify:     ${notifyState.notify}${notifyState.fallback !== null ? ` (fallback ${notifyState.fallback})` : ''}`,
       `  wake:       ${wakeLine}`,
+      ...(wakeWarning !== undefined ? [`WARNING: ${wakeWarning}`] : []),
       ...st.participants.map(
         (p) => `  ${p.status.padEnd(10)} ${p.participantId} (${p.role})${p.activeAttempt !== null ? ` — ${p.activeAttempt}` : ''}`,
       ),
@@ -3564,6 +3678,10 @@ async function startSupervisorUnderLock(
     );
   };
 
+  // Set by the wake capture below, before any pause can be reported.
+  let notifyRecipient: NotifyCapture = { captured: false, reason: 'capture not attempted' };
+  let wakeWarning: string | undefined;
+
   /**
    * Paused outcome: durable evidence + actionable recovery, never a throw.
    * `status` defaults to 'paused' (auto-resumable); an unconfirmed
@@ -3612,6 +3730,8 @@ async function startSupervisorUnderLock(
       startupRecord: SUPERVISOR_STARTUP_ARTIFACT,
       recovery,
       requestIds: rec.requestIds,
+      notifyRecipient,
+      ...(wakeWarning !== undefined ? { wakeWarning } : {}),
     };
     return {
       payload,
@@ -3622,6 +3742,7 @@ async function startSupervisorUnderLock(
         `  terminal: ${rec.terminalHandle ?? 'none yet'}`,
         `  evidence: ${SUPERVISOR_STARTUP_ARTIFACT}`,
         `  ${recovery}`,
+        ...(wakeWarning !== undefined ? [`WARNING: ${wakeWarning}`] : []),
       ].join('\n'),
     };
   };
@@ -3633,24 +3754,14 @@ async function startSupervisorUnderLock(
   // ── Wake recipient: capture BEFORE any binding mutation — and never
   // re-capture an implicit child target on replacement (first durable wins;
   // explicit --notify overrides). ─────────────────────────────────────────
-  const notifyRecipient = await captureRecipientBest({
+  notifyRecipient = await captureRecipientBest({
     runDir,
     to: opts.notify,
     callerHandle: process.env.ORCA_TERMINAL_HANDLE,
-    callerRunId: boundRunId ?? undefined,
-    self: {
-      orcaRunId: state.orcaRunId ?? undefined,
-      supervisorHandle: state.supervisor?.terminalHandle,
-      councilDispatchIds: [
-        ...(state.supervisor !== null && state.supervisor.dispatchId !== null
-          ? [state.supervisor.dispatchId]
-          : []),
-        ...state.participants.flatMap((p) =>
-          p.attempts.map((a) => a.dispatchId).filter((d): d is string => d !== null),
-        ),
-      ],
-    },
+    callerRunId: boundRunId !== null && boundRunId !== state.orcaRunId ? boundRunId : undefined,
+    self: recipientSelfFor(state),
   });
+  wakeWarning = await wakeWarningFor(runDir);
 
   // ── Recorded supervisor gate (--replace only) ─────────────────────────
   // --replace is the only door out of a recorded identity, and only after
@@ -4154,6 +4265,7 @@ async function startSupervisorUnderLock(
       resumed: !fresh,
       replacedFrom,
       notifyRecipient,
+      ...(wakeWarning !== undefined ? { wakeWarning } : {}),
       ...(helper !== null ? { helper } : {}),
       ...(submission !== null ? { submission } : {}),
       receipts: { taskCreate: taskReceipt, terminalCreate: termReceipt, workerStart: startReceipt },
@@ -4165,6 +4277,8 @@ async function startSupervisorUnderLock(
       `  terminal: ${rec2.terminalHandle} (${rec2.supervisor.command})`,
       `  dispatch: ${dispatchId}`,
       `  caller Run: ${rec2.boundRunId ?? 'none — implicit Run created/joined by worker-start'}`,
+      `  wake recipient: ${describeNotify(notifyRecipient)}`,
+      ...(wakeWarning !== undefined ? [`WARNING: ${wakeWarning}`] : []),
       ...(submission !== null
         ? [
             `  submit:   ${String(submission.state)} (${String(submission.evidence)})${submission.nudged === true ? ' after one bare Enter' : ''}` +
@@ -4202,11 +4316,14 @@ const HELP = `council — Multiagent Council CLI (docs/USAGE.md)
 usage: council <command> [flags] [--json]
 
 commands:
-  init      --objective <file> --target <path> --config <file>
+  init      --objective <file> --target <path> --config <file> [--notify <target>]
             create <target>/.council/runs/<crun_id>/ (COUNCIL_HOME relocates),
             snapshot the target, write the supervisor spec; the config must
             carry an explicit complete staff {organiser,scribe,supervisor}
-            of catalog AgentChoices — nothing defaults silently
+            of catalog AgentChoices — nothing defaults silently.
+            Wake recipient: --notify, else the caller's bound Orca Run
+            (run-current), else ORCA_TERMINAL_HANDLE; the second-best address
+            is kept as a fallback. No recipient → top-level wakeWarning
   catalog                       list supported agent lanes, postures/selectors
                                 and local binary presence (read-only; presence
                                 never implies auth/approval/free usage)
@@ -4231,14 +4348,17 @@ commands:
             resolve a persisted no-task launch intent: adopt the unique host
             task carrying this attempt's spec, or create exactly one task
             after a confirmed no-effect refusal; refuses on any ambiguity
-  approve   --run <runDir> --roster <file> [--note <text>]
+  approve   --run <runDir> --roster <file> [--note <text>] [--notify <target>]
             record the hash-bound roster approval (does not wake the supervisor)
-  status    --run <runDir>          phase age/deadline, last persisted activity,
+  status    --run <runDir> [--notify <target>]
+                                    phase age/deadline, last persisted activity,
                                     per-seat health + dispatch ids, budgets,
                                     quorum, supervisor probe (live/stale/
                                     unproven — never guessed), exact pending
                                     actions when actionable, wake recipient +
-                                    helper state, managed-artifact integrity
+                                    helper state (notifyState), managed-artifact
+                                    integrity; captures a wake recipient only
+                                    when none is persisted (or --notify)
   tail      --run <runDir> [--lines N]   last N journal events (read-only)
   verify    --run <runDir>          snapshot drift + approval binding +
                                     catalog fingerprint + managed-artifact

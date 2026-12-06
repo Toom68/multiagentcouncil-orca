@@ -21,7 +21,9 @@
  * - Delivery custody is journal-first, inside `progress/` and fully separate
  *   from the engine Store: intent + budget are persisted BEFORE the host
  *   send; `unknown`/in-flight outcomes are never resent; only a proven
- *   no-effects refusal (details.uncertain === false) may retry once.
+ *   no-effects refusal (details.uncertain === false) may retry once, and
+ *   only a proven non-delivery (refused / invalid_recipient) may trigger
+ *   ONE separately journaled send to the recorded `fallbackTo` address.
  * - The helper is argv-spawned, singleton via a nonce lease, finite in
  *   lifetime and message count, reads state.json/journal only (no worker or
  *   status polling), exits on terminal council state, and is never a daemon,
@@ -84,6 +86,14 @@ export interface ProgressRecipient {
   source: ProgressRecipientSource;
   recordedAt: string; // ISO-8601
   /**
+   * Second-best known address of the SAME initiating caller (its terminal
+   * handle when `to` is a run/dispatch target, its bound Run when `to` is a
+   * terminal). Used once per milestone only after a PROVEN non-delivery to
+   * `to`; absent on legacy files (no fallback = original behavior).
+   */
+  fallbackTo?: string;
+  fallbackSource?: ProgressRecipientSource;
+  /**
    * Audit trail: later caller evidence that disagreed with the kept target.
    * Bounded; informational only.
    */
@@ -104,6 +114,8 @@ export interface RecipientCaptureInput {
     orcaRunId?: string | null;
     supervisorHandle?: string | null;
     councilDispatchIds?: readonly string[];
+    /** Council-owned worker terminals (participant attempts). */
+    councilTerminalHandles?: readonly string[];
   };
   now?: Date;
 }
@@ -207,6 +219,11 @@ export interface ProgressDelivery {
   requestId?: string;
   messageId?: string;
   detail?: string;
+  /**
+   * Set on a fallback delivery record: the primary intent whose proven
+   * non-delivery triggered it. Its own intentId is `<primary>#fallback`.
+   */
+  fallbackOf?: string;
 }
 
 export interface ProgressOutbox {
@@ -278,6 +295,16 @@ export type ProgressNotifyOutcome =
   | 'skipped_terminal'
   | 'skipped_no_state';
 
+export interface ProgressFallbackResult {
+  to: string;
+  intentId: string;
+  outcome: 'sent' | 'deduped' | 'unknown' | 'refused_final' | 'budget_refused' | 'invalid_recipient' | 'error';
+  delivery?: DeliveryState;
+  requestId?: string;
+  messageId?: string;
+  detail?: string;
+}
+
 export interface ProgressNotifyResult {
   outcome: ProgressNotifyOutcome;
   intentId?: string;
@@ -285,6 +312,8 @@ export interface ProgressNotifyResult {
   requestId?: string;
   messageId?: string;
   detail?: string;
+  /** Present only when the primary proved non-delivery and a fallback exists. */
+  fallback?: ProgressFallbackResult;
 }
 
 export interface ProgressNotifier {
@@ -344,7 +373,7 @@ export interface HelperStatusView {
 export interface ProgressStatusView {
   recipient: ProgressRecipient | null;
   budget: ProgressBudget & { stageUsed: number; heartbeatUsed: number; budgetRefusals: number };
-  deliveries: { total: number; sent: number; unknown: number; refused: number; sending: number };
+  deliveries: { total: number; sent: number; unknown: number; refused: number; sending: number; fallback: number };
   lastDelivery: ProgressDelivery | null;
   helper: HelperStatusView;
   runStatus: string | null;
@@ -641,6 +670,13 @@ function recipientSelfViolation(
     return `target is the council supervisor terminal ${parsed.id}`;
   }
   if (
+    parsed.kind === 'terminal' &&
+    self.councilTerminalHandles !== undefined &&
+    self.councilTerminalHandles.includes(parsed.id)
+  ) {
+    return `target is a council-owned worker terminal ${parsed.id}`;
+  }
+  if (
     parsed.kind === 'dispatch' &&
     self.councilDispatchIds !== undefined &&
     self.councilDispatchIds.includes(parsed.id)
@@ -686,18 +722,64 @@ function resolveTarget(input: RecipientCaptureInput): Result<{ to: string; sourc
   );
 }
 
+type RecipientCandidate = { to: string; source: ProgressRecipientSource };
+
+/** Every VALID address this capture's evidence names, in preference order. */
+function evidencePool(input: RecipientCaptureInput): RecipientCandidate[] {
+  const pool: RecipientCandidate[] = [];
+  if (input.to !== undefined && mailTargetKind(input.to) !== null) pool.push({ to: input.to, source: 'explicit' });
+  if (input.callerRunId != null && input.callerRunId.length > 0 && mailTargetKind(`run:${input.callerRunId}`) !== null) {
+    pool.push({ to: `run:${input.callerRunId}`, source: 'caller_run' });
+  }
+  if (input.callerHandle !== undefined && input.callerHandle.length > 0 && mailTargetKind(input.callerHandle) !== null) {
+    pool.push({ to: input.callerHandle, source: 'caller_terminal' });
+  }
+  return pool;
+}
+
+/**
+ * Second-best address for `primaryTo`: the caller terminal for a run/
+ * dispatch primary, the caller Run for a terminal primary — never the
+ * primary itself and never a council self/child identity.
+ */
+function pickFallback(
+  primaryTo: string,
+  pool: readonly RecipientCandidate[],
+  self: RecipientCaptureInput['self'],
+): RecipientCandidate | undefined {
+  const primaryIsTerminal = mailTargetKind(primaryTo)?.kind === 'terminal';
+  const usable = pool.filter((c) => c.to !== primaryTo && recipientSelfViolation(c.to, self) === null);
+  const opposite = usable.find((c) => (mailTargetKind(c.to)?.kind === 'terminal') !== primaryIsTerminal);
+  return opposite ?? usable[0];
+}
+
+function withFallback(r: ProgressRecipient, fb: RecipientCandidate | undefined): ProgressRecipient {
+  const next: ProgressRecipient = { ...r };
+  delete next.fallbackTo;
+  delete next.fallbackSource;
+  if (fb === undefined || fb.to === r.to) return next;
+  return { ...next, fallbackTo: fb.to, fallbackSource: fb.source };
+}
+
 /**
  * Capture the initiating orchestrator's notify target durably — call at init
  * and start-supervisor BEFORE any binding mutation. Serialized under the
  * progress lock so concurrent captures cannot race. First durable target
  * wins; a captured terminal is upgraded once to a caller Run when a later
  * capture supplies one; only an explicit `to` overrides thereafter.
+ *
+ * Fallback: the second-best address of the same caller is persisted as
+ * `fallbackTo`. A kept recipient gains one only when this capture's
+ * evidence CORROBORATES it (names the kept target); a disagreeing caller
+ * never supplies a fallback. A recorded fallback is first-durable too —
+ * replaced only by an upgrade or explicit override.
  */
 export async function captureRecipient(
   input: RecipientCaptureInput,
 ): Promise<Result<ProgressRecipientResult>> {
   const now = () => input.now ?? new Date();
   const resolved = resolveTarget(input);
+  const pool = evidencePool(input);
   const abs = path.join(input.runDir, RECIPIENT_FILE);
 
   return withProgressLock(input.runDir, 8_000, now, async () => {
@@ -723,57 +805,87 @@ export async function captureRecipient(
     if (existing !== null) {
       if (cand.source !== 'explicit') {
         if (existing.source === 'caller_terminal' && cand.source === 'caller_run' && existing.to !== cand.to) {
-          // Upgrade a weaker handle capture to the durable parent Run once.
-          const upgraded: ProgressRecipient = {
-            ...existing,
-            to: cand.to,
-            source: 'caller_run',
-            observations: [
-              ...(existing.observations ?? []),
-              { to: existing.to, source: existing.source, at: existing.recordedAt, kept: cand.to },
-            ].slice(-8),
-          };
+          // Upgrade a weaker handle capture to the durable parent Run once;
+          // the demoted terminal becomes the fallback.
+          const demoted: RecipientCandidate = { to: existing.to, source: existing.source };
+          const upgraded = withFallback(
+            {
+              ...existing,
+              to: cand.to,
+              source: 'caller_run',
+              observations: [
+                ...(existing.observations ?? []),
+                { to: existing.to, source: existing.source, at: existing.recordedAt, kept: cand.to },
+              ].slice(-8),
+            },
+            recipientSelfViolation(demoted.to, input.self) === null
+              ? demoted
+              : pickFallback(cand.to, pool, input.self),
+          );
           const w = await atomicWriteJson(abs, upgraded);
           if (!w.ok) return w as Result<never>;
           return ok({ recipient: upgraded, changed: true });
         }
-        if (existing.to !== cand.to) {
-          const obs = [
-            ...(existing.observations ?? []),
-            { to: cand.to, source: cand.source, at: iso(now()), kept: existing.to },
-          ].slice(-8);
-          const kept: ProgressRecipient = { ...existing, observations: obs };
+        // Only evidence that names the kept target may add its fallback.
+        const corroborated = pool.some((c) => c.to === existing.to);
+        const fb =
+          corroborated && existing.fallbackTo === undefined
+            ? pickFallback(existing.to, pool, input.self)
+            : undefined;
+        if (existing.to !== cand.to || fb !== undefined) {
+          let kept: ProgressRecipient = existing;
+          if (existing.to !== cand.to) {
+            kept = {
+              ...kept,
+              observations: [
+                ...(existing.observations ?? []),
+                { to: cand.to, source: cand.source, at: iso(now()), kept: existing.to },
+              ].slice(-8),
+            };
+          }
+          if (fb !== undefined) kept = withFallback(kept, fb);
           const w = await atomicWriteJson(abs, kept);
           if (!w.ok) return w as Result<never>;
-          return ok({ recipient: kept, changed: false });
+          return ok({ recipient: kept, changed: fb !== undefined });
         }
         return ok({ recipient: existing, changed: false });
       }
       // Explicit override — deliberate operator invocation only.
       if (existing.to === cand.to && existing.source === 'explicit') {
-        return ok({ recipient: existing, changed: false });
+        const fb = existing.fallbackTo === undefined ? pickFallback(existing.to, pool, input.self) : undefined;
+        if (fb === undefined) return ok({ recipient: existing, changed: false });
+        const withFb = withFallback(existing, fb);
+        const w = await atomicWriteJson(abs, withFb);
+        if (!w.ok) return w as Result<never>;
+        return ok({ recipient: withFb, changed: true });
       }
-      const next: ProgressRecipient = {
-        schemaVersion: 1,
-        to: cand.to,
-        source: 'explicit',
-        recordedAt: iso(now()),
-        observations: [
-          ...(existing.observations ?? []),
-          { to: existing.to, source: existing.source, at: existing.recordedAt, kept: cand.to },
-        ].slice(-8),
-      };
+      const next = withFallback(
+        {
+          schemaVersion: 1,
+          to: cand.to,
+          source: 'explicit',
+          recordedAt: iso(now()),
+          observations: [
+            ...(existing.observations ?? []),
+            { to: existing.to, source: existing.source, at: existing.recordedAt, kept: cand.to },
+          ].slice(-8),
+        },
+        pickFallback(cand.to, pool, input.self),
+      );
       const w = await atomicWriteJson(abs, next);
       if (!w.ok) return w as Result<never>;
       return ok({ recipient: next, changed: true });
     }
 
-    const fresh: ProgressRecipient = {
-      schemaVersion: 1,
-      to: cand.to,
-      source: cand.source,
-      recordedAt: iso(now()),
-    };
+    const fresh = withFallback(
+      {
+        schemaVersion: 1,
+        to: cand.to,
+        source: cand.source,
+        recordedAt: iso(now()),
+      },
+      pickFallback(cand.to, pool, input.self),
+    );
     const w = await atomicWriteJson(abs, fresh);
     if (!w.ok) return w as Result<never>;
     return ok({ recipient: fresh, changed: true });
@@ -785,13 +897,32 @@ function parseRecipient(v: unknown): ProgressRecipient | null {
   if (r === undefined) return null;
   const to = asStr(r.to);
   const source = asStr(r.source);
-  const recordedAt = asStr(r.recordedAt);
+  // `capturedAt` is accepted as a legacy alias of `recordedAt`.
+  const recordedAt = asStr(r.recordedAt) ?? asStr(r.capturedAt);
   if (to === undefined || recordedAt === undefined) return null;
-  if (source !== 'explicit' && source !== 'caller_run' && source !== 'caller_terminal') return null;
+  if (!isRecipientSource(source)) return null;
   const observations = Array.isArray(r.observations)
     ? (r.observations.filter((o) => asRec(o) !== undefined) as ProgressRecipient['observations'])
     : undefined;
-  return { schemaVersion: 1, to, source, recordedAt, ...(observations === undefined ? {} : { observations }) };
+  // A malformed or self-equal fallback is dropped — the primary still works.
+  const fallbackTo = asStr(r.fallbackTo);
+  const fallbackSource = asStr(r.fallbackSource);
+  const fallback =
+    fallbackTo !== undefined && fallbackTo !== to && mailTargetKind(fallbackTo) !== null
+      ? { fallbackTo, ...(isRecipientSource(fallbackSource) ? { fallbackSource } : {}) }
+      : {};
+  return {
+    schemaVersion: 1,
+    to,
+    source,
+    recordedAt,
+    ...fallback,
+    ...(observations === undefined ? {} : { observations }),
+  };
+}
+
+function isRecipientSource(v: string | undefined): v is ProgressRecipientSource {
+  return v === 'explicit' || v === 'caller_run' || v === 'caller_terminal';
 }
 
 /** Read-only load of the persisted recipient (null when absent/malformed). */
@@ -1331,6 +1462,71 @@ const SEND_BUDGET_KIND: Record<ProgressKind, 'stage' | 'heartbeat'> = {
   helper_expired: 'stage',
 };
 
+interface BoundedSendOutcome {
+  delivery: 'sent' | 'unknown' | 'refused';
+  detail?: string;
+  requestId?: string;
+  messageId?: string;
+}
+
+/**
+ * One host send bounded by `timeoutMs`. Only a Result error carrying
+ * details.uncertain === false is a proven refusal; timeout, throw, a generic
+ * error or outcome:unknown are all UNKNOWN custody (possibly landed).
+ */
+async function boundedSend(
+  sendMail: ProgressSendMail,
+  input: ProgressSendMailInput,
+  timeoutMs: number,
+): Promise<BoundedSendOutcome> {
+  const sendPromise = Promise.resolve()
+    .then(() => sendMail(input))
+    .then(
+      (r): { tag: 'result'; r: typeof r } => ({ tag: 'result', r }),
+      (e): { tag: 'throw'; e: unknown } => ({ tag: 'throw', e }),
+    );
+  let timeoutTimer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ tag: 'timeout' }>((resolvePromise) => {
+    timeoutTimer = setTimeout(() => resolvePromise({ tag: 'timeout' }), timeoutMs);
+  });
+  const raced = await Promise.race([sendPromise, timeout]);
+  if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+  // A late-resolving send must never mutate delivery state post-timeout:
+  // the intent is already marked unknown — swallow its result.
+  void sendPromise.catch(() => undefined);
+
+  if (raced.tag === 'timeout') {
+    return {
+      delivery: 'unknown',
+      detail: `send timed out after ${timeoutMs}ms — outcome unproven, retained as unknown custody`,
+    };
+  }
+  if (raced.tag === 'throw') {
+    // A send that threw before a definitive no-effects proof is UNKNOWN:
+    // the mutation may have landed without a receipt.
+    return { delivery: 'unknown', detail: `send threw: ${describeErr(raced.e).slice(0, 300)} — treated as unknown` };
+  }
+  if (!raced.r.ok) {
+    const provenRefusal = raced.r.error.details?.uncertain === false;
+    return {
+      delivery: provenRefusal ? 'refused' : 'unknown',
+      detail: `${raced.r.error.code}: ${raced.r.error.message}`.slice(0, 400),
+    };
+  }
+  const delivery = raced.r.value.outcome === 'sent' ? 'sent' : 'unknown';
+  return {
+    delivery,
+    ...(raced.r.value.requestId === undefined ? {} : { requestId: raced.r.value.requestId }),
+    ...(raced.r.value.messageId === undefined ? {} : { messageId: raced.r.value.messageId }),
+    ...(delivery === 'unknown' ? { detail: 'host returned outcome:unknown' } : {}),
+  };
+}
+
+/** Primary delivery states that PROVE the wake did not land. */
+const PROVEN_NON_DELIVERY: ReadonlySet<DeliveryState> = new Set(['refused', 'refused_final', 'invalid_recipient']);
+
+const FALLBACK_SUFFIX = '#fallback';
+
 export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
   const now = () => (deps.now !== undefined ? deps.now() : new Date());
   const readState = deps.readState ?? fileReadState(deps.runDir);
@@ -1339,6 +1535,125 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
   const hbInterval = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const lockWaitMs = deps.lockWaitMs ?? 8_000;
   const fsyncDir = deps.fsyncDir ?? defaultFsyncDir;
+
+  /**
+   * One wake to `recipient.fallbackTo` after the primary PROVED non-delivery
+   * for this milestone. Same custody as the primary — self revalidation,
+   * budget charged at a journaled `<intent>#fallback` record BEFORE the host
+   * call, bounded send, receipt after — but never retried: any existing
+   * fallback record (sent/unknown/sending/refused) dedupes. Returns
+   * undefined when no distinct fallback is recorded. Never throws.
+   */
+  const sendFallback = async (a: {
+    recipient: ProgressRecipient;
+    intent: { intentId: string; kind: ProgressKind; stageKey: string };
+    primaryState: DeliveryState;
+    subject: string;
+    body: string;
+    facts: RunFacts;
+    at: Date;
+  }): Promise<ProgressFallbackResult | undefined> => {
+    const to = a.recipient.fallbackTo;
+    // Same destination string as the primary: its proof covers this target.
+    if (to === undefined || to === a.recipient.to) return undefined;
+    const intentId = `${a.intent.intentId}${FALLBACK_SUFFIX}`;
+    try {
+      const runId = a.facts.runId === 'unknown' ? null : a.facts.runId;
+      const outboxPath = path.join(deps.runDir, OUTBOX_FILE);
+      const budgetKind = SEND_BUDGET_KIND[a.intent.kind];
+      const violation = recipientSelfViolation(to, {
+        orcaRunId: a.facts.orcaRunId,
+        supervisorHandle: a.facts.supervisorHandle,
+        councilDispatchIds: a.facts.councilDispatchIds,
+      });
+      const lines = a.body.split('\n');
+      const noted = [
+        lines[0],
+        `delivery: fallback wake — the primary recipient ${a.recipient.to} proved non-delivery (${a.primaryState})`,
+        ...lines.slice(1),
+      ].join('\n');
+      const body = Buffer.byteLength(noted, 'utf8') <= MAX_BODY_BYTES ? noted : a.body;
+
+      type FbPrep = { action: 'deduped' } | { action: 'budget_refused' } | { action: 'invalid' } | { action: 'send' };
+      const prep = await withProgressLock<FbPrep>(deps.runDir, lockWaitMs, now, async () => {
+        const boxR = await readOutbox(deps.runDir, runId);
+        if (!boxR.ok) return boxR as Result<never>;
+        const box = boxR.value;
+        if (box.deliveries.some((d) => d.intentId === intentId)) return ok({ action: 'deduped' as const });
+        const base = {
+          intentId,
+          kind: a.intent.kind,
+          stageKey: a.intent.stageKey,
+          recipient: to,
+          createdAt: iso(a.at),
+          fallbackOf: a.intent.intentId,
+        };
+        let action: FbPrep['action'];
+        if (violation !== null) {
+          box.deliveries.push({ ...base, subject: '', body: '', attempts: 0, delivery: 'invalid_recipient', detail: violation });
+          action = 'invalid';
+        } else if (box.counters[budgetKind] >= (budgetKind === 'stage' ? budget.stageMax : budget.heartbeatMax)) {
+          box.counters.budgetRefusals += 1;
+          action = 'budget_refused';
+        } else {
+          box.deliveries.push({
+            ...base,
+            subject: a.subject,
+            body,
+            attempts: 1,
+            delivery: 'sending',
+            lastAttemptAt: iso(a.at),
+          });
+          box.counters[budgetKind] += 1; // charged at intent, before the host call
+          action = 'send';
+        }
+        const w = await atomicWriteJson(outboxPath, box, fsyncDir);
+        if (!w.ok) return w as Result<never>;
+        if (action !== 'budget_refused') await ensureOutboxWitness(deps.runDir, box.runId, fsyncDir);
+        return ok({ action });
+      });
+      if (!prep.ok) return { to, intentId, outcome: 'error', detail: `${prep.error.code}: ${prep.error.message}` };
+      if (prep.value.action === 'deduped') return { to, intentId, outcome: 'deduped' };
+      if (prep.value.action === 'budget_refused') return { to, intentId, outcome: 'budget_refused' };
+      if (prep.value.action === 'invalid') {
+        return { to, intentId, outcome: 'invalid_recipient', delivery: 'invalid_recipient', ...(violation !== null ? { detail: violation } : {}) };
+      }
+
+      const sent = await boundedSend(deps.sendMail, { to, subject: a.subject, body }, sendTimeoutMs);
+      const final: 'sent' | 'unknown' | 'refused_final' = sent.delivery === 'refused' ? 'refused_final' : sent.delivery;
+      const receipt = await withProgressLock(deps.runDir, lockWaitMs, now, async () => {
+        const boxR = await readOutbox(deps.runDir, runId);
+        if (!boxR.ok) return boxR as Result<never>;
+        const box = boxR.value;
+        const d = box.deliveries.find((x) => x.intentId === intentId);
+        if (d !== undefined) {
+          d.delivery = final;
+          if (sent.requestId !== undefined) d.requestId = sent.requestId;
+          if (sent.messageId !== undefined) d.messageId = sent.messageId;
+          if (sent.detail !== undefined) d.detail = sent.detail;
+          if (final === 'sent' || final === 'unknown') d.sentAt = iso(now());
+          const w = await atomicWriteJson(outboxPath, box, fsyncDir);
+          if (!w.ok) return w as Result<never>;
+        }
+        return ok(undefined);
+      });
+      if (!receipt.ok) {
+        // The send happened; its intent stays `sending` custody — never resent.
+        return { to, intentId, outcome: 'error', detail: `receipt not recorded: ${receipt.error.code}: ${receipt.error.message}` };
+      }
+      return {
+        to,
+        intentId,
+        outcome: final,
+        delivery: final,
+        ...(sent.requestId === undefined ? {} : { requestId: sent.requestId }),
+        ...(sent.messageId === undefined ? {} : { messageId: sent.messageId }),
+        ...(sent.detail === undefined ? {} : { detail: sent.detail }),
+      };
+    } catch (e) {
+      return { to, intentId, outcome: 'error', detail: `fallback send failed: ${describeErr(e)}` };
+    }
+  };
 
   const notify = async (event: ProgressEvent): Promise<Result<ProgressNotifyResult>> => {
     try {
@@ -1378,6 +1693,16 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
       if (recipient === null) {
         return ok({ outcome: 'no_recipient', intentId: intent.intentId });
       }
+      const { subject, body } = buildMessage(facts, event, intent.intentId, at);
+      // Proven non-delivery to the primary → at most one fallback wake.
+      const withFallbackWake = async (
+        res: ProgressNotifyResult,
+        primaryState: DeliveryState,
+      ): Promise<Result<ProgressNotifyResult>> => {
+        if (!PROVEN_NON_DELIVERY.has(primaryState)) return ok(res);
+        const fallback = await sendFallback({ recipient, intent, primaryState, subject, body, facts, at });
+        return ok(fallback === undefined ? res : { ...res, fallback });
+      };
       const violation = recipientSelfViolation(recipient.to, {
         orcaRunId: facts.orcaRunId,
         supervisorHandle: facts.supervisorHandle,
@@ -1407,17 +1732,21 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
           await ensureOutboxWitness(deps.runDir, box.runId, fsyncDir);
           return ok('recorded' as const);
         });
-        void recResult;
-        return ok({ outcome: 'invalid_recipient', intentId: intent.intentId, detail: violation });
+        if (!recResult.ok) {
+          return ok({ outcome: 'invalid_recipient', intentId: intent.intentId, detail: violation });
+        }
+        return withFallbackWake(
+          { outcome: 'invalid_recipient', intentId: intent.intentId, detail: violation },
+          'invalid_recipient',
+        );
       }
 
-      const { subject, body } = buildMessage(facts, event, intent.intentId, at);
       const outboxPath = path.join(deps.runDir, OUTBOX_FILE);
       const budgetKind = SEND_BUDGET_KIND[intent.kind];
 
       // ── Phase 1 (locked): dedupe check, budget charge, persist intent ──
       type Prep =
-        | { action: 'deduped' }
+        | { action: 'deduped'; state: DeliveryState; to: string }
         | { action: 'budget_refused' }
         | { action: 'send'; delivery: ProgressDelivery };
       const prep = await withProgressLock<Prep>(deps.runDir, lockWaitMs, now, async () => {
@@ -1426,18 +1755,19 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
         const box = boxR.value;
         const existing = box.deliveries.find((d) => d.intentId === intent.intentId);
         if (existing !== undefined) {
+          const deduped = { action: 'deduped' as const, state: existing.delivery, to: existing.recipient };
           if (existing.delivery === 'sent' || existing.delivery === 'unknown' || existing.delivery === 'sending') {
-            return ok({ action: 'deduped' as const });
+            return ok(deduped);
           }
           if (existing.delivery === 'invalid_recipient' || existing.delivery === 'refused_final') {
-            return ok({ action: 'deduped' as const });
+            return ok(deduped);
           }
           // 'refused' with attempts left → the single allowed retry.
           if (existing.attempts >= 2) {
             existing.delivery = 'refused_final';
             const w = await atomicWriteJson(outboxPath, box, fsyncDir);
             if (!w.ok) return w as Result<never>;
-            return ok({ action: 'deduped' as const });
+            return ok({ ...deduped, state: 'refused_final' as const });
           }
           existing.attempts += 1;
           existing.lastAttemptAt = iso(at);
@@ -1476,52 +1806,22 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
       });
       if (!prep.ok) return failRes(prep.error);
       if (prep.value.action === 'deduped') {
-        return ok({ outcome: 'deduped', intentId: intent.intentId });
+        // A recorded proven non-delivery to THIS recipient whose fallback
+        // never got journaled (crash, or the fallback was captured later)
+        // still earns its single fallback wake; the fallback record dedupes.
+        const res: ProgressNotifyResult = { outcome: 'deduped', intentId: intent.intentId };
+        return prep.value.to === recipient.to ? withFallbackWake(res, prep.value.state) : ok(res);
       }
       if (prep.value.action === 'budget_refused') {
         return ok({ outcome: 'budget_refused', intentId: intent.intentId });
       }
 
       // ── Phase 2 (unlocked): bounded host send ──
-      const sendInput: ProgressSendMailInput = { to: recipient.to, subject, body };
-      const sendPromise = Promise.resolve()
-        .then(() => deps.sendMail(sendInput))
-        .then(
-          (r): { tag: 'result'; r: typeof r } => ({ tag: 'result', r }),
-          (e): { tag: 'throw'; e: unknown } => ({ tag: 'throw', e }),
-        );
-      let timeoutTimer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<{ tag: 'timeout' }>((resolvePromise) => {
-        timeoutTimer = setTimeout(() => resolvePromise({ tag: 'timeout' }), sendTimeoutMs);
-      });
-      const raced = await Promise.race([sendPromise, timeout]);
-      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
-      // A late-resolving send must never mutate delivery state post-timeout:
-      // the intent is already marked unknown — swallow its result.
-      void sendPromise.catch(() => undefined);
-
-      let delivery: DeliveryState;
-      let detail: string | undefined;
-      let requestId: string | undefined;
-      let messageId: string | undefined;
-      if (raced.tag === 'timeout') {
-        delivery = 'unknown';
-        detail = `send timed out after ${sendTimeoutMs}ms — outcome unproven, retained as unknown custody`;
-      } else if (raced.tag === 'throw') {
-        // A send that threw before a definitive no-effects proof is UNKNOWN:
-        // the mutation may have landed without a receipt.
-        delivery = 'unknown';
-        detail = `send threw: ${describeErr(raced.e).slice(0, 300)} — treated as unknown`;
-      } else if (!raced.r.ok) {
-        const provenRefusal = raced.r.error.details?.uncertain === false;
-        delivery = provenRefusal ? 'refused' : 'unknown';
-        detail = `${raced.r.error.code}: ${raced.r.error.message}`.slice(0, 400);
-      } else {
-        delivery = raced.r.value.outcome === 'sent' ? 'sent' : 'unknown';
-        requestId = raced.r.value.requestId;
-        messageId = raced.r.value.messageId;
-        if (delivery === 'unknown') detail = 'host returned outcome:unknown';
-      }
+      const { delivery, detail, requestId, messageId } = await boundedSend(
+        deps.sendMail,
+        { to: recipient.to, subject, body },
+        sendTimeoutMs,
+      );
 
       // ── Phase 3 (locked): record the delivery receipt ──
       const finalDelivery: DeliveryState =
@@ -1546,14 +1846,17 @@ export function createProgressNotifier(deps: ProgressDeps): ProgressNotifier {
       });
       if (!receipt.ok) return failRes(receipt.error);
 
-      return ok({
-        outcome: finalDelivery,
-        intentId: intent.intentId,
-        delivery: finalDelivery,
-        ...(requestId === undefined ? {} : { requestId }),
-        ...(messageId === undefined ? {} : { messageId }),
-        ...(detail === undefined ? {} : { detail }),
-      });
+      return withFallbackWake(
+        {
+          outcome: finalDelivery,
+          intentId: intent.intentId,
+          delivery: finalDelivery,
+          ...(requestId === undefined ? {} : { requestId }),
+          ...(messageId === undefined ? {} : { messageId }),
+          ...(detail === undefined ? {} : { detail }),
+        },
+        finalDelivery,
+      );
     } catch (e) {
       return failRes(err('io_error', `progress notify failed: ${describeErr(e)}`));
     }
@@ -2023,8 +2326,9 @@ export async function progressStatus(runDir: string): Promise<Result<ProgressSta
     const box = boxR.ok ? boxR.value : emptyOutbox(null);
     const outboxState: ProgressStatusView['outboxState'] = boxR.ok ? 'ok' : 'unavailable';
     const deliveries = box.deliveries;
-    const counts = { total: deliveries.length, sent: 0, unknown: 0, refused: 0, sending: 0 };
+    const counts = { total: deliveries.length, sent: 0, unknown: 0, refused: 0, sending: 0, fallback: 0 };
     for (const d of deliveries) {
+      if (d.fallbackOf !== undefined) counts.fallback += 1;
       if (d.delivery === 'sent') counts.sent += 1;
       else if (d.delivery === 'unknown' || d.delivery === 'sending') counts.unknown += 1;
       else if (d.delivery === 'refused' || d.delivery === 'refused_final' || d.delivery === 'invalid_recipient') {

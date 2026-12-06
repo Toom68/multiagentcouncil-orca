@@ -438,7 +438,10 @@ test('thrown sendMail and generic Result error both map to unknown custody', asy
 });
 
 test('proven no-effects refusal retries exactly once, then refuses final', async () => {
-  const dir = await notifiedRun();
+  // No fallback address known (run only) — the original single-target path.
+  const dir = tmpRun();
+  writeState(dir, makeState());
+  await capture(dir, { callerHandle: undefined });
   const { calls, send } = fakeSend(() =>
     failRes({ code: 'adapter_error', message: 'definitely refused', details: { uncertain: false } }),
   );
@@ -1356,4 +1359,307 @@ test('explicit discussion cursor keys replays independently of current facts', a
   assert.equal(cur.intentId, 'stage:discussing:r2:responses');
   assert.match(calls[calls.length - 1].subject, /round 2 responses/);
   assert.equal(calls.length, 3);
+});
+
+// ─── wake fallback recipient ────────────────────────────────────────────────
+
+const REFUSED = failRes({ code: 'adapter_error', message: 'definitely refused', details: { uncertain: false } });
+
+/** Send impl: per-target verdicts; default = sent. */
+function routedSend(verdicts: Record<string, () => Result<{ outcome: 'sent' | 'unknown'; requestId?: string; messageId?: string }>>) {
+  return fakeSend((i) => (verdicts[i.to] !== undefined ? verdicts[i.to]() : ok({ outcome: 'sent', requestId: `req_${i.to}` })));
+}
+
+function writeRecipient(dir: string, rec: Record<string, unknown>): void {
+  mkdirSync(join(dir, PROGRESS_DIR), { recursive: true });
+  writeFileSync(join(dir, RECIPIENT_FILE), JSON.stringify(rec));
+}
+
+test('capture persists the second-best caller address as fallbackTo (run ↔ terminal)', async () => {
+  // Run primary → caller terminal is the fallback.
+  const a = tmpRun();
+  const ra = unwrap(await capture(a));
+  assert.equal(ra.recipient.to, 'run:run_primary');
+  assert.equal(ra.recipient.fallbackTo, 'term_primary');
+  assert.equal(ra.recipient.fallbackSource, 'caller_terminal');
+
+  // Terminal only → no fallback (nothing second-best is known).
+  const b = tmpRun();
+  const rb = unwrap(await capture(b, { callerRunId: null }));
+  assert.equal(rb.recipient.to, 'term_primary');
+  assert.equal(rb.recipient.fallbackTo, undefined);
+
+  // Explicit terminal primary → the caller Run is the fallback.
+  const c = tmpRun();
+  const rc = unwrap(await capture(c, { to: 'term_explicit' }));
+  assert.equal(rc.recipient.to, 'term_explicit');
+  assert.equal(rc.recipient.fallbackTo, 'run:run_primary');
+
+  // Explicit dispatch primary → the caller terminal is preferred.
+  const d = tmpRun();
+  const rd = unwrap(await capture(d, { to: 'dispatch:ctx_x' }));
+  assert.equal(rd.recipient.fallbackTo, 'term_primary');
+
+  // A self/council address is never a fallback.
+  const e = tmpRun();
+  const re = unwrap(await capture(e, { self: { orcaRunId: 'run_child9', supervisorHandle: 'term_primary' } }));
+  assert.equal(re.recipient.to, 'run:run_primary');
+  assert.equal(re.recipient.fallbackTo, undefined);
+  const f = tmpRun();
+  const rf = unwrap(await capture(f, { self: { councilTerminalHandles: ['term_primary'] } }));
+  assert.equal(rf.recipient.fallbackTo, undefined);
+  const g = tmpRun();
+  const rg = await capture(g, { callerRunId: null, self: { councilTerminalHandles: ['term_primary'] } });
+  assert.equal(rg.ok, false);
+  assert.match(rg.ok ? '' : rg.error.message, /council-owned worker terminal/);
+});
+
+test('upgrade terminal → Run demotes the terminal to fallback', async () => {
+  const dir = tmpRun();
+  unwrap(await capture(dir, { callerRunId: null }));
+  const up = unwrap(await capture(dir, { callerRunId: 'run_primary', callerHandle: undefined }));
+  assert.equal(up.recipient.to, 'run:run_primary');
+  assert.equal(up.recipient.fallbackTo, 'term_primary');
+  assert.equal(up.changed, true);
+});
+
+test('legacy recipient gains a fallback only from corroborating evidence; first fallback wins', async () => {
+  const dir = tmpRun();
+  writeRecipient(dir, { schemaVersion: 1, to: 'run:run_origin', source: 'caller_run', recordedAt: new Date(T0).toISOString() });
+  // A different caller (other Run + its terminal) never supplies a fallback.
+  const other = unwrap(await capture(dir, { callerRunId: 'run_other', callerHandle: 'term_other' }));
+  assert.equal(other.recipient.to, 'run:run_origin');
+  assert.equal(other.recipient.fallbackTo, undefined);
+  assert.equal(other.changed, false);
+
+  // The same caller (names run_origin) adds its terminal once.
+  const same = unwrap(await capture(dir, { callerRunId: 'run_origin', callerHandle: 'term_origin' }));
+  assert.equal(same.recipient.fallbackTo, 'term_origin');
+  assert.equal(same.changed, true);
+
+  // A later corroborating capture never replaces the recorded fallback.
+  const later = unwrap(await capture(dir, { callerRunId: 'run_origin', callerHandle: 'term_later' }));
+  assert.equal(later.recipient.fallbackTo, 'term_origin');
+  assert.equal(later.changed, false);
+});
+
+test('recipient file parses legacy {to,source,capturedAt} and drops malformed/self-equal fallbacks', async () => {
+  const dir = tmpRun();
+  writeRecipient(dir, { to: 'run:run_legacy', source: 'caller_run', capturedAt: new Date(T0).toISOString() });
+  const legacy = unwrap(await loadRecipient(dir))!;
+  assert.equal(legacy.to, 'run:run_legacy');
+  assert.equal(legacy.fallbackTo, undefined);
+
+  writeRecipient(dir, { schemaVersion: 1, to: 'run:r', source: 'caller_run', recordedAt: new Date(T0).toISOString(), fallbackTo: 'not a target' });
+  assert.equal(unwrap(await loadRecipient(dir))!.fallbackTo, undefined);
+  writeRecipient(dir, { schemaVersion: 1, to: 'term_a', source: 'caller_terminal', recordedAt: new Date(T0).toISOString(), fallbackTo: 'term_a' });
+  assert.equal(unwrap(await loadRecipient(dir))!.fallbackTo, undefined);
+});
+
+test('proven refusal sends ONE journaled fallback; the primary retry never re-sends the fallback', async () => {
+  const dir = await notifiedRun(); // run:run_primary + fallback term_primary
+  const { calls, send } = routedSend({
+    'run:run_primary': () => REFUSED,
+    term_primary: () => ok({ outcome: 'sent', requestId: 'req_fb', messageId: 'msg_fb' }),
+  });
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+
+  const r1 = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r1.outcome, 'refused');
+  assert.equal(r1.fallback?.outcome, 'sent');
+  assert.equal(r1.fallback?.to, 'term_primary');
+  assert.equal(r1.fallback?.intentId, 'stage:organising#fallback');
+  assert.deepEqual(calls.map((c) => c.to), ['run:run_primary', 'term_primary']);
+  assert.match(calls[1].body, /fallback wake — the primary recipient run:run_primary proved non-delivery \(refused\)/);
+  assert.equal(calls[1].subject, calls[0].subject);
+
+  let box = readOutboxFile(dir);
+  assert.equal(box.counters.stage, 2, 'the fallback send is charged to the stage budget');
+  const fb = box.deliveries.find((d) => d.intentId === 'stage:organising#fallback')!;
+  assert.equal(fb.fallbackOf, 'stage:organising');
+  assert.equal(fb.recipient, 'term_primary');
+  assert.equal(fb.delivery, 'sent');
+  assert.equal(fb.requestId, 'req_fb');
+
+  // The primary's single allowed retry → refused_final; the fallback dedupes.
+  const r2 = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r2.outcome, 'refused_final');
+  assert.equal(r2.fallback?.outcome, 'deduped');
+  const r3 = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r3.outcome, 'deduped');
+  assert.equal(r3.fallback?.outcome, 'deduped');
+  assert.deepEqual(calls.map((c) => c.to), ['run:run_primary', 'term_primary', 'run:run_primary']);
+  box = readOutboxFile(dir);
+  assert.equal(box.counters.stage, 2);
+  assert.equal(box.deliveries.length, 2);
+});
+
+test('unknown / thrown / generic-error / timed-out primary sends NEVER trigger the fallback', async () => {
+  const cases: ProgressSendMail[] = [
+    async () => ok({ outcome: 'unknown' }),
+    async () => {
+      throw new Error('adapter exploded');
+    },
+    async () => failRes({ code: 'adapter_error', message: 'mystery' }),
+    () => new Promise(() => undefined), // never settles → timeout
+  ];
+  for (const impl of cases) {
+    const dir = await notifiedRun();
+    const seen: string[] = [];
+    const send: ProgressSendMail = (i) => {
+      seen.push(i.to);
+      return impl(i);
+    };
+    const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0), sendTimeoutMs: 50 });
+    const r = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+    assert.equal(r.outcome, 'unknown');
+    assert.equal(r.fallback, undefined);
+    const again = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+    assert.equal(again.outcome, 'deduped');
+    assert.equal(again.fallback, undefined);
+    assert.deepEqual(seen, ['run:run_primary']);
+    assert.equal(readOutboxFile(dir).deliveries.length, 1);
+  }
+});
+
+test('invalid (self) primary recipient → fallback wake; a legacy file without fallback stays single-target', async () => {
+  const dir = tmpRun();
+  writeState(dir, makeState());
+  writeRecipient(dir, {
+    schemaVersion: 1,
+    to: 'run:run_child9',
+    source: 'caller_run',
+    recordedAt: new Date(T0).toISOString(),
+    fallbackTo: 'term_primary',
+    fallbackSource: 'caller_terminal',
+  });
+  const { calls, send } = fakeSend();
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+  const r = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r.outcome, 'invalid_recipient');
+  assert.equal(r.fallback?.outcome, 'sent');
+  assert.deepEqual(calls.map((c) => c.to), ['term_primary']);
+  const again = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(again.fallback?.outcome, 'deduped');
+  assert.equal(calls.length, 1);
+
+  // Legacy (no fallbackTo) refusal: identical to the original behavior.
+  const legacy = tmpRun();
+  writeState(legacy, makeState());
+  writeRecipient(legacy, { schemaVersion: 1, to: 'run:run_primary', source: 'caller_run', recordedAt: new Date(T0).toISOString() });
+  const l = fakeSend(() => REFUSED);
+  const ln = createProgressNotifier({ runDir: legacy, sendMail: l.send, now: () => new Date(T0) });
+  const lr = unwrap(await ln.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(lr.outcome, 'refused');
+  assert.equal(lr.fallback, undefined);
+  assert.equal(l.calls.length, 1);
+  assert.equal(readOutboxFile(legacy).deliveries.length, 1);
+});
+
+test('the fallback is self-revalidated at send time — recorded, never sent', async () => {
+  const dir = tmpRun();
+  writeState(dir, makeState({ supervisor: { terminalHandle: 'term_sup', dispatchId: null } }));
+  writeRecipient(dir, { schemaVersion: 1, to: 'run:run_primary', source: 'caller_run', recordedAt: new Date(T0).toISOString(), fallbackTo: 'term_sup' });
+  const { calls, send } = fakeSend(() => REFUSED);
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+  const r = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r.fallback?.outcome, 'invalid_recipient');
+  assert.equal(calls.length, 1);
+  const fb = readOutboxFile(dir).deliveries.find((d) => d.fallbackOf !== undefined)!;
+  assert.equal(fb.delivery, 'invalid_recipient');
+  assert.equal(fb.attempts, 0);
+});
+
+test('fallback sends respect budgets: a spent stage budget refuses durably; heartbeats charge heartbeat', async () => {
+  const dir = await notifiedRun();
+  const { calls, send } = routedSend({ 'run:run_primary': () => REFUSED });
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0), budget: { stageMax: 1 } });
+  const r = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r.outcome, 'refused');
+  assert.equal(r.fallback?.outcome, 'budget_refused');
+  assert.equal(calls.length, 1);
+  const box = readOutboxFile(dir);
+  assert.equal(box.counters.stage, 1);
+  assert.equal(box.counters.budgetRefusals, 1);
+
+  const hb = await notifiedRun();
+  const h = routedSend({ 'run:run_primary': () => REFUSED });
+  const hn = createProgressNotifier({ runDir: hb, sendMail: h.send, now: () => new Date(T0) });
+  const hr = unwrap(await hn.notify({ kind: 'heartbeat' }));
+  assert.equal(hr.fallback?.outcome, 'sent');
+  const hbox = readOutboxFile(hb);
+  assert.equal(hbox.counters.heartbeat, 2);
+  assert.equal(hbox.counters.stage, 0);
+});
+
+test('a fallback refusal is final and an unknown fallback is never resent', async () => {
+  const dir = await notifiedRun();
+  const { calls, send } = fakeSend(() => REFUSED);
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+  const r = unwrap(await n.notify({ kind: 'blocked', reason: 'x' }));
+  assert.equal(r.fallback?.outcome, 'refused_final');
+  unwrap(await n.notify({ kind: 'blocked', reason: 'x' }));
+  unwrap(await n.notify({ kind: 'blocked', reason: 'x' }));
+  assert.equal(calls.filter((c) => c.to === 'term_primary').length, 1);
+
+  const dir2 = await notifiedRun();
+  const u = routedSend({ 'run:run_primary': () => REFUSED, term_primary: () => ok({ outcome: 'unknown' }) });
+  const n2 = createProgressNotifier({ runDir: dir2, sendMail: u.send, now: () => new Date(T0) });
+  assert.equal(unwrap(await n2.notify({ kind: 'stage', status: 'organising' })).fallback?.outcome, 'unknown');
+  assert.equal(unwrap(await n2.notify({ kind: 'stage', status: 'organising' })).fallback?.outcome, 'deduped');
+  assert.equal(u.calls.filter((c) => c.to === 'term_primary').length, 1);
+});
+
+test('a recorded refused_final primary with no fallback record earns it once on the next notify', async () => {
+  const dir = await notifiedRun();
+  const box: ProgressOutbox = {
+    schemaVersion: 1,
+    runId: 'crun_test',
+    counters: { stage: 1, heartbeat: 0, budgetRefusals: 0 },
+    deliveries: [
+      {
+        intentId: 'stage:organising',
+        kind: 'stage',
+        stageKey: 'organising',
+        subject: 'x',
+        body: 'y',
+        recipient: 'run:run_primary',
+        createdAt: new Date(T0).toISOString(),
+        attempts: 2,
+        delivery: 'refused_final',
+      },
+    ],
+  };
+  writeFileSync(join(dir, OUTBOX_FILE), JSON.stringify(box));
+  const { calls, send } = fakeSend();
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+  const r = unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r.outcome, 'deduped');
+  assert.equal(r.fallback?.outcome, 'sent');
+  assert.deepEqual(calls.map((c) => c.to), ['term_primary']);
+  assert.equal(unwrap(await n.notify({ kind: 'stage', status: 'organising' })).fallback?.outcome, 'deduped');
+  assert.equal(calls.length, 1);
+
+  // A refused record for a DIFFERENT (older) recipient never triggers it.
+  const dir2 = await notifiedRun();
+  writeFileSync(join(dir2, OUTBOX_FILE), JSON.stringify({ ...box, deliveries: [{ ...box.deliveries[0], recipient: 'run:run_old' }] }));
+  const c2 = fakeSend();
+  const n2 = createProgressNotifier({ runDir: dir2, sendMail: c2.send, now: () => new Date(T0) });
+  const r2 = unwrap(await n2.notify({ kind: 'stage', status: 'organising' }));
+  assert.equal(r2.outcome, 'deduped');
+  assert.equal(r2.fallback, undefined);
+  assert.equal(c2.calls.length, 0);
+});
+
+test('progressStatus counts fallback deliveries and exposes fallbackTo', async () => {
+  const dir = await notifiedRun();
+  const { send } = routedSend({ 'run:run_primary': () => REFUSED });
+  const n = createProgressNotifier({ runDir: dir, sendMail: send, now: () => new Date(T0) });
+  unwrap(await n.notify({ kind: 'stage', status: 'organising' }));
+  const s = unwrap(await progressStatus(dir));
+  assert.equal(s.recipient?.fallbackTo, 'term_primary');
+  assert.equal(s.deliveries.total, 2);
+  assert.equal(s.deliveries.fallback, 1);
+  assert.equal(s.deliveries.sent, 1);
+  assert.equal(s.deliveries.refused, 1);
 });

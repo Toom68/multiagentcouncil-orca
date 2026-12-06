@@ -966,8 +966,12 @@ async function approvalGateRun(): Promise<InitFixture & { rosterPath: string }> 
   return { ...f, rosterPath };
 }
 
+/** Supervisor approval wakes only — approve now also captures the caller
+ *  (term_primary) as the wake recipient, whose progress notice is separate. */
 const approvalSends = (log: string) =>
-  orcaCalls(log).filter((a) => a[1] === 'send' && a.some((t) => /approval granted/.test(t)));
+  orcaCalls(log).filter(
+    (a) => a[1] === 'send' && a.some((t) => /approval granted/.test(t)) && a[a.indexOf('--to') + 1] !== 'term_primary',
+  );
 
 test('approve: the supervisor wake goes to dispatch:<id> without --dispatch-id; a clean receipt has no error fields', async () => {
   const f = await approvalGateRun();
@@ -983,6 +987,14 @@ test('approve: the supervisor wake goes to dispatch:<id> without --dispatch-id; 
   assert.ok(!argv.includes('--dispatch-id'), `no --dispatch-id payload: ${argv.join(' ')}`);
   assert.equal(argv[argv.indexOf('--from') + 1], 'term_primary');
   assert.deepEqual(r.body.supervisorWake, { to: 'dispatch:ctx_sup', outcome: 'sent', requestId: 'req_w1' });
+  // The approver had no recipient from init: approve captured its terminal,
+  // and the primary-side approval notice reached it.
+  assert.equal((r.body.notifyRecipient as { recipient?: string }).recipient, 'term_primary');
+  assert.equal(r.body.wakeWarning, undefined);
+  assert.ok(
+    orcaCalls(log).some((a) => a[1] === 'send' && a[a.indexOf('--to') + 1] === 'term_primary' && a.some((t) => /approval granted/.test(t))),
+    'approval progress notice sent to the captured caller terminal',
+  );
 });
 
 test('approve: an uncertain supervisor wake shows the journaled host errorCode in JSON and human output', async () => {
@@ -3227,6 +3239,111 @@ test('init captures the caller bound Run as the wake recipient; --notify overrid
   ) as { to: string; source: string };
   assert.equal(recipient2.to, 'run:run_explicit');
   assert.equal(recipient2.source, 'explicit');
+});
+
+/** Fresh init inputs (target + objective + staff config) in `dir`. */
+function initArgs(dir: string, extra: string[] = []): string[] {
+  const target = path.join(dir, 'target');
+  writeTree(target, { 'src/a.js': 'const a = 1;\n' });
+  const objective = path.join(dir, 'objective.md');
+  writeFileSync(objective, 'Objective.\n');
+  return ['init', '--objective', objective, '--target', target, '--config', staffConfig(dir), ...extra];
+}
+
+test('init captures via run-current even WITHOUT ORCA_TERMINAL_HANDLE, and keeps the terminal as fallback when known', async () => {
+  // No terminal identity in env, but Orca still knows the caller's Run.
+  const dir = tmp('init-no-handle');
+  const { env, log } = fakeOrca(dir, { 'orchestration run-current': [{ ok: true, result: { runId: 'run_parent' } }] });
+  env.COUNCIL_HOME = path.join(dir, 'council-home');
+  const r = await cliJson([...initArgs(dir), '--json'], env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(hasCall(log, 'orchestration run-current'), true);
+  const notify = r.body.notifyRecipient as { captured: boolean; recipient?: string; fallback?: string };
+  assert.equal(notify.captured, true);
+  assert.equal(notify.recipient, 'run:run_parent');
+  assert.equal(notify.fallback, undefined);
+  assert.equal(r.body.wakeWarning, undefined);
+
+  // Run + terminal known → terminal persisted as the fallback address.
+  const dir2 = tmp('init-fallback');
+  const f2 = fakeOrca(dir2, { 'orchestration run-current': [{ ok: true, result: { runId: 'run_parent' } }] }, 'term_primary');
+  f2.env.COUNCIL_HOME = path.join(dir2, 'council-home');
+  const r2 = await cliJson([...initArgs(dir2), '--json'], f2.env);
+  assert.equal(r2.code, 0, r2.stdout + r2.stderr);
+  const rec = JSON.parse(readFileSync(path.join(r2.body.runDir as string, 'progress', 'recipient.json'), 'utf8')) as Record<string, unknown>;
+  assert.equal(rec.to, 'run:run_parent');
+  assert.equal(rec.fallbackTo, 'term_primary');
+  assert.equal((r2.body.notifyRecipient as { fallback?: string }).fallback, 'term_primary');
+});
+
+test('no recipient after every attempt → top-level wakeWarning (JSON + human) and status reports notify none', async () => {
+  const dir = tmp('init-nowake');
+  const env: NodeJS.ProcessEnv = { COUNCIL_HOME: path.join(dir, 'council-home'), ORCA_CLI_COMMAND: NO_ORCA };
+  const r = await cliJson([...initArgs(dir), '--json'], env);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.match(r.body.wakeWarning as string, /no wake recipient — this council will not notify you; pass --notify <target> or watch `council status --run /);
+  assert.equal((r.body.notifyRecipient as { captured: boolean }).captured, false);
+  const runDir = r.body.runDir as string;
+  assert.equal(existsSync(path.join(runDir, 'progress', 'recipient.json')), false);
+
+  const dirH = tmp('init-nowake-human');
+  const h = await cli(initArgs(dirH), { COUNCIL_HOME: path.join(dirH, 'council-home'), ORCA_CLI_COMMAND: NO_ORCA });
+  assert.equal(h.code, 0, h.stdout + h.stderr);
+  assert.match(h.stdout, /^WARNING: no wake recipient/m);
+
+  // status: persisted notify state + warning; no evidence → nothing written.
+  const s = await cliJson(['status', '--run', runDir, '--json'], env);
+  assert.equal(s.code, 0, s.stdout + s.stderr);
+  const ns = s.body.notifyState as { notify: string; fallback: string | null; deliveries: { total: number } | null };
+  assert.equal(ns.notify, 'none');
+  assert.equal(ns.fallback, null);
+  assert.equal(ns.deliveries?.total, 0);
+  assert.match(s.body.wakeWarning as string, /no wake recipient/);
+  assert.equal((s.body.notifyCapture as { captured: boolean }).captured, false);
+  assert.equal(existsSync(path.join(runDir, 'progress', 'recipient.json')), false);
+  const sh = await cli(['status', '--run', runDir], env);
+  assert.match(sh.stdout, /^ {2}notify: {5}none$/m);
+  assert.match(sh.stdout, /^WARNING: no wake recipient/m);
+
+  // status --notify fixes it; later status sees the persisted target and
+  // never re-captures (no run-current read once a recipient exists).
+  const fixed = await cliJson(['status', '--run', runDir, '--notify', 'term_fix', '--json'], env);
+  assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
+  assert.equal((fixed.body.notifyState as { notify: string }).notify, 'term_fix');
+  assert.equal(fixed.body.wakeWarning, undefined);
+  const { env: fenv, log } = fakeOrca(tmp('status-norecap'), { 'orchestration run-current': [{ ok: true, result: { runId: 'run_other' } }] }, 'term_other');
+  const again = await cliJson(['status', '--run', runDir, '--json'], { ...env, ...fenv });
+  assert.equal(again.code, 0, again.stdout + again.stderr);
+  assert.equal((again.body.notifyState as { notify: string }).notify, 'term_fix');
+  assert.equal(again.body.notifyCapture, undefined);
+  assert.equal(hasCall(log, 'orchestration run-current'), false);
+});
+
+test('status captures a missing recipient from the caller but never a council-owned terminal', async () => {
+  const f = await initRun();
+  // The recorded supervisor running status must not become the recipient.
+  const store = createStore({ runDir: f.runDir });
+  assert.ok((await store.withLock(async () => {
+    const st = await store.loadState();
+    if (!st.ok) return st;
+    st.value.supervisor = { terminalHandle: 'term_sup', dispatchId: 'ctx_sup' };
+    return store.saveState(st.value);
+  })).ok);
+  const sup = fakeOrca(tmp('status-sup'), { 'orchestration run-current': [{ ok: true, result: { runId: null } }] }, 'term_sup');
+  const s1 = await cliJson(['status', '--run', f.runDir, '--json'], { ...f.env, ...sup.env });
+  assert.equal(s1.code, 0, s1.stdout + s1.stderr);
+  assert.equal((s1.body.notifyCapture as { captured: boolean }).captured, false);
+  assert.equal((s1.body.notifyState as { notify: string }).notify, 'none');
+  assert.equal(existsSync(path.join(f.runDir, 'progress', 'recipient.json')), false);
+
+  // The initiating primary running status gets captured (run + fallback).
+  const prim = fakeOrca(tmp('status-prim'), { 'orchestration run-current': [{ ok: true, result: { runId: 'run_caller' } }] }, 'term_primary');
+  const s2 = await cliJson(['status', '--run', f.runDir, '--json'], { ...f.env, ...prim.env });
+  assert.equal(s2.code, 0, s2.stdout + s2.stderr);
+  const ns = s2.body.notifyState as { notify: string; fallback: string | null };
+  assert.equal(ns.notify, 'run:run_caller');
+  assert.equal(ns.fallback, 'term_primary');
+  assert.equal(s2.body.wakeWarning, undefined);
 });
 
 test('start-supervisor --replace preserves the first durable recipient — never recaptured from the child context', async () => {
